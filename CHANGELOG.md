@@ -1,5 +1,8 @@
 v0.22.2
 
+- Fix `tile_functions_fasta` crash when sequence column contains empty/missing
+  values: skip non-string entries (pandas `NaN`) before calling `aligner.map()`
+  to avoid `AttributeError: 'float' object has no attribute 'encode'`
 - Fix `tile_functions_parasail` D/I CIGAR inversion: `nw_trace_scan_profile_16`
   returns a CIGAR from the profile's perspective, so insertion and deletion ops
   were swapped relative to SAM convention; normalize before parsing
@@ -8,7 +11,7 @@ v0.22.2
 - Add insertion and deletion generation to `sequence_pileup.py` benchmark
   (Poisson-sampled ~3 insertions and ~3 deletions per sequence in addition to SNPs)
 
-v0.22.1
+Cv0.22.1
 
 - Fix release to actually include latest files
 

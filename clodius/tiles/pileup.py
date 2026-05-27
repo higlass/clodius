@@ -377,6 +377,8 @@ def tile_functions_fasta(seqs, refseqs, cluster=None, values=None, chromsizes=No
 
     tile = []
     for i, seq in enumerate(seqs):
+        if not isinstance(seq, str):
+            continue
         for hit in aligner.map(seq, cs=True):
             # Convert mappy alignment to substitutions format (0-based to 1-based)
             start = hit.r_st + 1
