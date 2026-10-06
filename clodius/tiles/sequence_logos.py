@@ -11,22 +11,32 @@ import base64
 from typing import Optional
 
 
-def tile_functions(
-    sequences,
+def pwm_tile_functions(
+    pwm,
+    seqs,
     seqtype: Optional[Literal["dna", "protein"]] = None,
-    refseq=None,
-    **kwargs,
 ):
-    pwm, seqs = generate_pwm_from_sequences(sequences, seqtype=seqtype, refseq=refseq)
+    """Build sequence-logo tileset functions from a position weight matrix.
 
+    Parameters
+    ----------
+    pwm: dict
+        Mapping of {base: [probabilities]} as produced by the helpers in
+        ``clodius.alignment``.
+    seqs: list of str
+        The aligned sequences the PWM was derived from (returned in tileset
+        info as ``aligned_seqs``).
+    seqtype: "dna" | "protein", optional
+        Alphabet to use.  Inferred from the size of the PWM when not provided.
+    """
     if seqtype is None:
-        seqtype = "dna" if len(pwm) == 4 else "protein"
+        seqtype = "dna" if len(pwm) == len(DNA_ALPHABET) else "protein"
     if seqtype == "dna":
         alphabet = DNA_ALPHABET
     elif seqtype == "protein":
         alphabet = PROTEIN_ALPHABET
     else:
-        raise ValueError(f"Unknown type: {type}. Expected 'dna'.")
+        raise ValueError(f"Unknown seqtype: {seqtype}. Expected 'dna' or 'protein'.")
 
     vector = np.array([pwm[b] for b in alphabet])
 
@@ -73,6 +83,16 @@ def tile_functions(
         return to_ret
 
     return {"tileset_info": tileset_info, "tiles": tiles}
+
+
+def tile_functions(
+    sequences,
+    seqtype: Optional[Literal["dna", "protein"]] = None,
+    refseq=None,
+    **kwargs,
+):
+    pwm, seqs = generate_pwm_from_sequences(sequences, seqtype=seqtype, refseq=refseq)
+    return pwm_tile_functions(pwm, seqs, seqtype=seqtype)
 
 
 def get_local_tiles(filename, colname=None, colnum=None, sep=","):

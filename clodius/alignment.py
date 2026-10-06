@@ -274,6 +274,53 @@ def make_pwm_from_alignment(
     return pwm, seqs
 
 
+def make_pwm_from_aligned_strings(
+    aligned_seqs, pseudocount=0, seqtype: Optional[Literal["dna", "protein"]] = None
+):
+    """
+    Build a PWM from sequences that are already aligned (equal length columns).
+
+    Unlike :func:`make_pwm_from_alignment`, this takes raw aligned strings and
+    does not re-align them.  It is used for formats such as a3m where the
+    alignment to the query is already encoded in the file.
+
+    Args:
+        aligned_seqs (list of str): Aligned sequences, all sharing a common
+            column coordinate system (shorter sequences are treated as
+            right-padded with gaps).
+        pseudocount (int): Pseudocount for smoothing.
+        seqtype ("dna" | "protein", optional): Alphabet to use.  Inferred from
+            the sequence content when not provided.
+
+    Returns:
+        pwm (dict): Dictionary of {base: [probabilities]}.
+        seqs (list of str): The upper-cased aligned sequences.
+    """
+    upper = [s.upper() for s in aligned_seqs]
+
+    if seqtype is None:
+        all_chars = set()
+        for s in upper:
+            all_chars.update(s)
+        seqtype = "dna" if all_chars <= set("ACGTUN-") else "protein"
+
+    alphabet = DNA_ALPHABET if seqtype == "dna" else PROTEIN_ALPHABET
+
+    seq_length = max((len(s) for s in upper), default=0)
+    pwm = {base: [] for base in alphabet}
+
+    for pos in range(seq_length):
+        column = [s[pos] for s in upper if pos < len(s)]
+        counts = Counter(column)
+
+        total = sum(counts.get(base, 0) + pseudocount for base in alphabet)
+        for base in alphabet:
+            prob = (counts.get(base, 0) + pseudocount) / total if total else 0.0
+            pwm[base].append(prob)
+
+    return pwm, upper
+
+
 def generate_pwm_from_sequences(
     sequences,
     seq_ids=None,
