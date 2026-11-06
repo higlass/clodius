@@ -1,5 +1,9 @@
+import bz2
 import functools as ft
+import gzip
 import hashlib
+import lzma
+import zipfile
 import math
 import os
 import random
@@ -200,14 +204,34 @@ def get_bedfile_values(filename, chromsizes, settings):
         # Then we have to figure out how it's compressed because we expect a
         # file pointer with no compression enabled
         compression = get_file_compression(filename)
+        # The lines are read here rather than by pandas, so decompress them here too.
+        if compression == "gzip":
+            source = gzip.GzipFile(fileobj=filename)
+        elif compression == "bz2":
+            source = bz2.BZ2File(filename)
+        elif compression == "xz":
+            source = lzma.LZMAFile(filename)
+        elif compression == "zip":
+            archive = zipfile.ZipFile(filename)
+            source = io.BytesIO(archive.read(archive.namelist()[0]))
+        else:
+            source = filename
+
+        # Filter out UCSC track definition headers (lines starting with "track", "browser", etc.)
+        # These are metadata lines that should be ignored when parsing BED data
+        lines = []
+        for line in source:
+            decoded_line = line.decode("ISO-8859-1") if isinstance(line, bytes) else line
+            stripped = decoded_line.strip()
+            if stripped and not stripped.startswith("#") and not stripped.startswith("track") and not stripped.startswith("browser"):
+                lines.append(decoded_line)
 
         t = pd.read_csv(
-            filename,
+            io.StringIO("".join(lines)),
             header=None,
             delimiter="\t",
             encoding="ISO-8859-1",
             comment="#",
-            compression=compression,
         )
 
         orig_columns = list(t.columns)

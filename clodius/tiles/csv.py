@@ -14,6 +14,7 @@ def csv_sequence_tileset_functions(
     fasta_datafile=None,
     chromsizes_datafile=None,
     chromsizes=None,
+    require_reference=True,
 ):
     """Read a csv file and return a list of sequences.
 
@@ -77,8 +78,17 @@ def csv_sequence_tileset_functions(
                     chromsizes = chromsizes_as_array(chromsizes_datafile)
                 else:
                     chromsizes = [[r["id"], len(r["seq"])] for r in refseqs]
-        else:
+        elif require_reference:
             raise ValueError("No reference row or fasta file provided")
+        else:
+            # MSA mode: no reference needed (e.g. sequence logos).
+            # tile_functions will determine its own coordinate space.
+            refseqs = []
+            if chromsizes is None:
+                max_len = max(
+                    (len(s) for s in sequences if isinstance(s, str)), default=0
+                )
+                chromsizes = [["msa", max_len]]
 
     tf = tile_functions(
         sequences,

@@ -973,9 +973,14 @@ def _bedgraph(
     # prev_value = 0
 
     for line in f:
+        # Skip UCSC track definition headers (track, browser lines)
+        stripped_line = line.strip()
+        if stripped_line.startswith("track") or stripped_line.startswith("browser"):
+            continue
+
         # each line should indicate a chromsome, start position and end
         # position
-        parts = line.strip().split()
+        parts = stripped_line.split()
 
         start_genome_pos = chrom_info.cum_chrom_lengths[parts[chrom_col - 1]] + int(
             parts[from_pos_col - 1]

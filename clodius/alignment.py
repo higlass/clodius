@@ -346,7 +346,12 @@ def generate_pwm_from_sequences(
         # A reference sequence is provided, use it for alignment
         alignment = refseq_alignment(sequences, refseq, seq_ids, seqtype)
     else:
-        alignment = run_clustal_omega(sequences, seq_ids, seqtype=seqtype)
+        try:
+            alignment = run_clustal_omega(sequences, seq_ids, seqtype=seqtype)
+        except FileNotFoundError:
+            # clustalo not available: fall back to pairwise alignment against
+            # the first sequence (requires only BioPython, no external tools)
+            alignment = refseq_alignment(sequences, sequences[0], seq_ids, seqtype)
 
     pwm, seqs = make_pwm_from_alignment(
         alignment, pseudocount=pseudocount, seqtype=seqtype
