@@ -1,0 +1,289 @@
+import base64
+
+import h5py
+import numpy as np
+import pytest
+
+from clodius.msa import (
+    CELL_RGB,
+    GAP_SYMBOL,
+    MISMATCH_BIT,
+    build_msa,
+    dataset_path,
+    file_resolutions,
+    add_reference,
+    row_names,
+)
+from clodius.tiles import msa as ctm
+
+# Three species over two blocks; "dog" is missing from the second block, and the
+# columns run past one 4-column bin so the last bin of every level is short.
+MAF = """##maf version=1
+a score=1
+s human.chr1 0 10 + 100 ACGTACGTAC
+s mouse.chr1 0 10 + 100 ACGAACGTA-
+s dog.chr1   0 10 + 100 TCGTNCGTAC
+
+a score=2
+s human.chr1 10 7 + 100 GGGcccA
+s mouse.chr1 10 7 + 100 GGGTCCA
+s mouse.chr9 50 7 + 100 AAAAAAA
+"""
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("msa")
+    maf = tmp / "toy.maf"
+    maf.write_text(MAF)
+    out = tmp / "toy.msa.h5"
+    build_msa(str(maf), str(out), chunk_columns=8)
+    return str(out)
+
+
+@pytest.fixture(scope="module")
+def wide(tmp_path_factory):
+    """Random blocks wide enough for three levels, with a short last bin in each."""
+    rng = np.random.default_rng(1)
+    names = ["a", "b", "c", "d", "e"]
+    lines = ["##maf version=1"]
+    for block in range(60):
+        width = int(rng.integers(50, 200))
+        base = rng.choice(list("ACGT"), width)
+        lines.append("a score=0")
+        for name in names:
+            if rng.random() < 0.2:
+                continue
+            seq = base.copy()
+            flip = rng.random(width) < 0.1
+            seq[flip] = rng.choice(list("ACGT-N"), flip.sum())
+            lines.append(f"s {name}.x 0 {width} + 1000 {''.join(seq)}")
+        lines.append("")
+    # Odd width, so the last bin of every level is short.
+    lines += ["a score=0", "s a.x 0 5 + 1000 ACGTA", "s b.x 0 5 + 1000 TTTTT", ""]
+    tmp = tmp_path_factory.mktemp("msa_wide")
+    maf = tmp / "wide.maf"
+    maf.write_text("\n".join(lines))
+    out = tmp / "wide.msa.h5"
+    build_msa(str(maf), str(out), chunk_columns=1000)
+    return str(out)
+
+
+def test_raw_cells_and_consensus(built):
+    with h5py.File(built) as f:
+        assert row_names(f) == ["human", "mouse", "dog"]
+        raw = f[dataset_path(1, "raw")][:]
+    assert raw.shape == (3, 17)
+    # Column 0: A, A, T -> consensus A, so only dog differs.
+    assert list(raw[:, 0]) == [0, 0, 3 | MISMATCH_BIT]
+    # Dog is not in the second block, so it is all gap there.
+    assert (raw[2, 10:] == GAP_SYMBOL).all()
+    # Lower case is the same base; the second mouse copy (chr9) is ignored.
+    assert list(raw[1, 10:13] & 7) == [2, 2, 2]
+    # N never counts as a mismatch.
+    assert raw[2, 4] == 4
+
+
+def test_levels_are_averages_of_the_raw_cells(wide):
+    with h5py.File(wide) as f:
+        raw = f[dataset_path(1, "raw")][:]
+        columns = raw.shape[1]
+        assert file_resolutions(f) == [1, 4, 16, 64]
+        assert columns % 64 != 0
+        for resolution in file_resolutions(f)[1:]:
+            mean = f[dataset_path(resolution, "mean")][:]
+            for b in range(mean.shape[1]):
+                cells = raw[:, b * resolution : (b + 1) * resolution]
+                truth = CELL_RGB[cells].mean(axis=1)
+                assert np.abs(mean[:, b] - truth).max() <= 1, (resolution, b)
+            assert mean.shape[1] == -(-columns // resolution)
+
+
+def decode(tile, name, dtype=np.uint8):
+    return np.frombuffer(base64.b64decode(tile[name]), dtype=dtype)
+
+
+def test_tiles(wide):
+    info = ctm.tileset_info(wide)
+    rows, columns = info["shape"]
+    assert info["resolutions"] == [1, 4, 16, 64]
+    # z counts from the coarsest level, as HiGlass does.
+    (_, raw_tile), (_, overview) = ctm.tiles(wide, ["x.3.1.0.u", "x.0.0.0.u"])
+    assert raw_tile["kind"] == "raw" and raw_tile["startColumn"] == 256
+    data = decode(raw_tile, "data").reshape(rows, 256)
+    with h5py.File(wide) as f:
+        assert (data == f[dataset_path(1, "raw")][:, 256:512]).all()
+        mean = f[dataset_path(64, "mean")][:]
+    assert overview["kind"] == "overview" and overview["resolution"] == 64
+    assert overview["validBins"] == -(-columns // 64)
+    tile_mean = decode(overview, "mean").reshape(rows, 256, 3)
+    assert (tile_mean[:, : overview["validBins"]] == mean).all()
+    assert (tile_mean[:, overview["validBins"] :] == 0).all()
+    assert decode(overview, "peak").size == rows * 256 * 4
+    assert decode(overview, "stats").size == rows * 256 * 2
+
+
+def test_sorted_tiles_follow_the_order(built):
+    # Column 0 is A, A, T: the T row (dog) sorts last.
+    (_, order), (_, tile) = ctm.tiles(built, ["x.order.c0", "x.0.0.0.c0"])
+    assert list(decode(order, "order", np.int32)) == [0, 1, 2]
+    (_, order) = ctm.tiles(built, ["x.order.c4"])[0]
+    # Column 4: A, A, N -> N (4) after the A rows.
+    assert list(decode(order, "order", np.int32)) == [0, 1, 2]
+    (_, order) = ctm.tiles(built, ["x.order.c9"])[0]
+    # Column 9: C, gap, C -> the gap row (mouse) sinks to the bottom.
+    assert list(decode(order, "order", np.int32)) == [0, 2, 1]
+    (_, tile) = ctm.tiles(built, ["x.0.0.0.c9"])[0]
+    data = decode(tile, "data").reshape(3, 256)
+    assert (data[2, 9] & 7) == GAP_SYMBOL
+
+
+def test_bad_ids_are_errors(built):
+    for tile_id in ["x.9.0.0.u", "x.0.5.0.u", "x.0.0.1.u", "x.0.0.0.c999", "x.order.c999", "x.0.0.0.zz"]:
+        assert "error" in ctm.tiles(built, [tile_id])[0][1], tile_id
+
+
+def test_finest_level_peak_is_mean_and_rate(wide):
+    with h5py.File(wide) as f:
+        assert dataset_path(4, "peak") not in f and dataset_path(16, "peak") in f
+        mean, stats = f[dataset_path(4, "mean")][:], f[dataset_path(4, "stats")][:]
+    rows = mean.shape[0]
+    # z = 2 is resolution 4 when the levels are 1, 4, 16, 64.
+    (_, tile) = ctm.tiles(wide, ["x.2.0.0.u"])[0]
+    peak = decode(tile, "peak").reshape(rows, 256, 4)
+    assert (peak[:, :, :3] == mean[:, :256]).all()
+    assert (peak[:, :, 3] == stats[:, :256, 1]).all()
+
+
+def test_multivec_style_names(wide):
+    with h5py.File(wide) as f:
+        assert f["info"].attrs["tile-size"] == 256
+        assert list(f["chroms"]["name"][:]) == [b"alignment"]
+        assert int(f["chroms"]["length"][0]) == f["info"].attrs["columns"]
+        assert set(f["resolutions"]) == {"1", "4", "16", "64"}
+        assert set(f["resolutions/16"]) == {"values", "peak", "stats"}
+
+
+@pytest.fixture(scope="module")
+def with_reference(tmp_path_factory):
+    """Blocks with gaps in the reference ("ref") and reference stretches in no block.
+    Also returns column_of[position] (-1 if unaligned), found by walking the MAF."""
+    rng = np.random.default_rng(7)
+    length = 6000
+    column_of = np.full(length, -1)
+    lines = ["##maf version=1"]
+    position, column = 0, 0
+    while True:
+        position += int(rng.integers(0, 60))  # reference bases in no block
+        width = int(rng.integers(20, 120))
+        ref = rng.choice(list("ACGT"), width)
+        ref[rng.random(width) < 0.15] = "-"
+        bases = int((ref != "-").sum())
+        if position + bases > length:
+            break
+        for i in np.flatnonzero(ref != "-"):
+            column_of[position + int((ref[:i] != "-").sum())] = column + i
+        lines += ["a score=0", f"s ref.chr1 {position} {bases} + {length} {''.join(ref)}"]
+        for name in ["b", "c"]:
+            seq = rng.choice(list("ACGT-"), width)
+            lines.append(f"s {name}.x 0 {width} + 1000 {''.join(seq)}")
+        lines.append("")
+        position += bases
+        column += width
+    tmp = tmp_path_factory.mktemp("msa_ref")
+    maf = tmp / "ref.maf"
+    maf.write_text("\n".join(lines))
+    out = tmp / "ref.msa.h5"
+    build_msa(str(maf), str(out), chunk_columns=500)
+    return str(out), str(maf), column_of
+
+
+def test_reference_table(with_reference, tmp_path):
+    path, maf, column_of = with_reference
+    reference = ctm._reference(path)
+    assert reference.name == "ref.chr1" and reference.length == len(column_of)
+    assert (reference.columns_of(np.arange(len(column_of))) == column_of).all()
+    # add_reference on a copy without the table rebuilds the same one.
+    copy = tmp_path / "copy.h5"
+    copy.write_bytes(open(path, "rb").read())
+    with h5py.File(copy, "r+") as f:
+        del f["reference"]
+    add_reference(maf, str(copy))
+    with h5py.File(path) as a, h5py.File(copy) as b:
+        for name in ("ref_start", "column_start", "length"):
+            assert (a["reference"][name][:] == b["reference"][name][:]).all()
+
+
+def test_reference_tiles(with_reference):
+    path, _, column_of = with_reference
+    info = ctm.tileset_info(path)
+    assert info["reference"]["resolutions"] == [1, 4, 16, 64]
+    with h5py.File(path) as f:
+        raw = f[dataset_path(1, "raw")][:]
+    rows = raw.shape[0]
+
+    # z = 3 is resolution 1: one cell per reference base, blank where unaligned.
+    (_, tile) = ctm.tiles(path, ["x.3.1.0.u.r"])[0]
+    assert tile["coordinates"] == "reference" and tile["startColumn"] == 256
+    data = decode(tile, "data").reshape(rows, 256)
+    cols = column_of[256:512]
+    assert (data[:, cols >= 0] == raw[:, cols[cols >= 0]]).all()
+    assert (data[:, cols < 0] == GAP_SYMBOL).all()
+
+    def truth(positions):
+        cols = column_of[positions]
+        cols = cols[cols >= 0]
+        return CELL_RGB[raw[:, cols]].mean(axis=1) if len(cols) else None
+
+    # Up to EXACT_RESOLUTION: the mean of the aligned bases' cells.
+    for z, resolution in [(2, 4), (1, 16), (0, 64)]:
+        (_, tile) = ctm.tiles(path, [f"x.{z}.0.0.u.r"])[0]
+        assert tile["resolution"] == resolution
+        mean = decode(tile, "mean").reshape(rows, 256, 3)
+        for b in range(tile["validBins"]):
+            expected = truth(np.arange(b * resolution, min((b + 1) * resolution, len(column_of))))
+            if expected is None:
+                assert (mean[:, b] == CELL_RGB[GAP_SYMBOL]).all()
+            else:
+                assert np.abs(mean[:, b] - expected).max() <= 0.5 + 1e-9, (resolution, b)
+
+
+def test_reference_tiles_from_a_stored_level(with_reference, monkeypatch):
+    """Past EXACT_RESOLUTION, each stored bin counts by how many of its columns fall
+    between the reference bin's first aligned base and the next bin's."""
+    path, _, column_of = with_reference
+    monkeypatch.setattr(ctm, "EXACT_RESOLUTION", 4)
+    (_, tile) = ctm.tiles(path, ["x.1.0.0.u.r"])[0]
+    assert tile["resolution"] == 16
+    with h5py.File(path) as f:
+        child = f[dataset_path(4, "mean")][:].astype(np.float64)
+    rows = child.shape[0]
+    mean = decode(tile, "mean").reshape(rows, 256, 3)
+    edges = ctm._reference(path).column_edges(np.minimum(np.arange(257) * 16, len(column_of)))
+    for b in range(tile["validBins"]):
+        if edges[b] == edges[b + 1]:
+            assert (mean[:, b] == CELL_RGB[GAP_SYMBOL]).all()
+            continue
+        columns = np.arange(edges[b], edges[b + 1])
+        expected = child[:, columns // 4].mean(axis=1)
+        assert np.abs(mean[:, b] - expected).max() <= 0.5 + 1e-9, b
+
+
+def test_reference_sort_and_errors(with_reference):
+    path, _, column_of = with_reference
+    position = int(np.flatnonzero(column_of >= 0)[10])
+    unaligned = int(np.flatnonzero(column_of < 0)[0])
+    (_, by_position), (_, by_column) = ctm.tiles(path, [f"x.order.c{position}.r", f"x.order.c{column_of[position]}"])
+    assert by_position["order"] == by_column["order"]
+    assert "error" in ctm.tiles(path, [f"x.order.c{unaligned}.r"])[0][1]
+    assert "error" in ctm.tiles(path, [f"x.3.0.0.c{unaligned}.r"])[0][1]
+    assert "error" in ctm.tiles(path, ["x.9.0.0.u.r"])[0][1]
+
+
+def test_no_reference_table_without_a_clean_reference(wide):
+    # Every block of `wide` starts at 0, so its reference overlaps itself.
+    with h5py.File(wide) as f:
+        assert "reference" not in f
+    assert "reference" not in ctm.tileset_info(wide)
+    assert "error" in ctm.tiles(wide, ["x.0.0.0.u.r"])[0][1]
+    assert "error" in ctm.tiles(wide, ["x.order.c0.r"])[0][1]

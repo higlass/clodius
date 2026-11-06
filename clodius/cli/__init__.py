@@ -20,4 +20,5 @@ from . import (  # noqa: F401
     # https://docs.python.org/2/tutorial/modules.html#importing-from-a-package
     aggregate,
     convert,
+    msa,
 )
