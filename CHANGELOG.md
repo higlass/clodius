@@ -1,3 +1,21 @@
+Unreleased
+
+- Add `clodius aggregate msa`: turn a MAF alignment into one HDF5 file
+  (`higlass-msa/2`, multivec-style names) with raw cells and every 4x zoom level
+  (mean color, worst 4-column stretch, non-gap and mismatch stats), each the exact
+  average of the level below
+- Add a reference run table to MSA files mapping reference (e.g. hg38) positions to
+  alignment columns, and `clodius.msa.add_reference` to add it without a rebuild
+- Add `clodius.tiles.msa`: tiles by `z.x.rowBlock.sortKey`, rows sorted by the symbol
+  at a column, and tiles in reference coordinates with a trailing `.r`
+- Add a3m multiple sequence alignment tile support (`clodius.tiles.a3m`)
+- Fall back to pairwise alignment against the first sequence when `clustalo` is not
+  installed in `generate_pwm_from_sequences`
+- Add `require_reference` to `csv_sequence_tileset_functions` so sequence logos can
+  be made from an MSA with no reference row
+- Skip UCSC `track` and `browser` header lines in BED files and bedGraph input to
+  `clodius aggregate bedgraph`
+
 v0.22.2
 
 - Fix `tile_functions_fasta` crash when sequence column contains empty/missing
