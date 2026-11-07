@@ -13,6 +13,10 @@ a UCSC multiz file) instead of alignment columns: ``x`` and the sort key's numbe
 count reference bases, columns where the reference has a gap are left out, and
 reference bases in no block are blank. ``order.c<position>.r`` is the same for orders.
 
+``genome_offset`` finds where the reference chromosome starts in its genome's
+chromsizes; ``tile_functions(path, genome)`` reports that in the tileset info, and
+the track then lines the alignment up with that genome's other tracks.
+
 In column coordinates every tile is a slice of stored arrays. In reference
 coordinates a tile is gathered through the file's ``reference`` run table: up to
 EXACT_RESOLUTION bases per bin exactly from the cells, coarser ones from the stored
@@ -29,19 +33,20 @@ import numpy as np
 
 from clodius.msa import (
     BLOCK_ROWS,
-    CELL_RGB,
     FORMAT,
     GAP_SYMBOL,
-    MISMATCH_BIT,
+    LETTERS,
     PEAK_WIDTH,
     TILE_BINS,
     Level,
     _pack,
     dataset_path,
     file_resolutions,
-    peak_of,
+    letter_counts,
     resolutions,
     row_names,
+    stored_resolutions,
+    summary,
 )
 
 _lock = threading.Lock()
@@ -56,7 +61,9 @@ def _open(path):
     """`path` is a filename or an open binary file object, as a server may hand over."""
     f = h5py.File(path, "r")
     if "info" not in f or f["info"].attrs.get("format") != FORMAT:
-        raise ValueError(f"{path} is not a {FORMAT} file")
+        found = f["info"].attrs.get("format") if "info" in f else None
+        hint = "; rebuild it with `clodius aggregate msa`" if found else ""
+        raise ValueError(f"{path} is not a {FORMAT} file (it is {found or 'no MSA file'}){hint}")
     return f
 
 
@@ -110,7 +117,47 @@ def _reference(path):
         return Reference(f["reference"], int(f["info"].attrs["columns"]))
 
 
-def tileset_info(path):
+def reference_species(path):
+    """The reference's species (the assembly, ``hg38`` of ``hg38.chr22``), or None if
+    the file has no reference table."""
+    reference = _reference(path)
+    return reference.name.split(".", 1)[0] if reference is not None else None
+
+
+def genome_offset(path, chromsizes, assembly=None):
+    """Where the file's reference chromosome starts in a genome.
+
+    `chromsizes` lists the genome's ``(chrom, length)`` pairs in order; the reference
+    ``hg38.chr22`` is looked up as ``chr22``. Raises ValueError when there is no
+    reference table, the chromosome is not in `chromsizes`, or its length there
+    differs from the alignment's.
+    """
+    reference = _reference(path)
+    if reference is None:
+        raise ValueError("This alignment has no reference table (see clodius.msa.add_reference)")
+    chrom = reference.name.split(".", 1)[-1]
+    genome = assembly or "the genome"
+    offset = 0
+    for name, length in chromsizes:
+        length = int(length)
+        if name == chrom:
+            if length != reference.length:
+                raise ValueError(
+                    f"{chrom} is {reference.length:,} bases long in the alignment "
+                    f"({reference.name}) but {length:,} in {genome}'s chromsizes"
+                )
+            return offset
+        offset += length
+    raise ValueError(f"{chrom} (from {reference.name}) is not in {genome}'s chromsizes")
+
+
+def tileset_info(path, genome=None):
+    """`genome`, if given, is passed on as the info's ``genome`` entry: where the
+    reference chromosome sits in its genome (``assembly``, ``chrom``, ``offset``) or
+    why it can't be placed (``assembly``, ``error``). Nothing else changes; the track
+    decides whether to use it."""
+    if genome is not None:
+        return {**tileset_info(path), "genome": genome}
     f = _open(path)
     columns = int(f["info"].attrs["columns"])
     levels = file_resolutions(f)
@@ -133,6 +180,9 @@ def tileset_info(path):
         "max_width": levels[-1] * TILE_BINS,
         "shape": [int(f["info"].attrs["rows"]), columns],
         "rowNames": row_names(f),
+        # The letters of an overview tile's `letters`, in order: matching bases, N,
+        # gap, differing bases.
+        "letters": LETTERS,
         "datatype": "msa",
     }
 
@@ -199,18 +249,6 @@ def _read_columns(dataset, rows, columns):
     return np.concatenate(parts, axis=1)
 
 
-def _read_peak_rows(level, rows, start, stop):
-    if "peak" in level:
-        return _read_rows(level["peak"], rows, start, stop)
-    return peak_of(_read_rows(level["mean"], rows, start, stop), _read_rows(level["stats"], rows, start, stop))
-
-
-def _blank(n_rows, n_bins):
-    """Mean color of bins with no aligned cell (a gap's), and zeros."""
-    mean = np.broadcast_to(CELL_RGB[GAP_SYMBOL], (n_rows, n_bins, 3)).copy()
-    return mean, np.zeros((n_rows, n_bins))
-
-
 def _reference_from_cells(f, reference, rows, resolution, start_bin, n_bins):
     """Bins of `resolution` reference bases, from the cells of the aligned ones. At
     resolution 1 these are the cells themselves."""
@@ -223,48 +261,53 @@ def _reference_from_cells(f, reference, rows, resolution, start_bin, n_bins):
     cells[:, aligned] = _read_columns(f[dataset_path(1, "raw")], rows, cols[aligned])
     if resolution == 1:
         return cells
+    return _bins_from_cells(cells, aligned, resolution, n_bins)
 
+
+def _columns_from_cells(f, rows, resolution, start_bin, n_bins, columns):
+    """Bins of `resolution` alignment columns, averaged from the cells: the levels a
+    file does not store."""
+    start = start_bin * resolution
+    stop = min(columns, (start_bin + n_bins) * resolution)
+    cells = np.full((len(rows), n_bins * resolution), GAP_SYMBOL, dtype=np.uint8)
+    cells[:, : stop - start] = _read_rows(f[dataset_path(1, "raw")], rows, start, stop)
+    valid = np.zeros(n_bins * resolution, dtype=bool)
+    valid[: stop - start] = True
+    return _bins_from_cells(cells, valid, resolution, n_bins)
+
+
+def _bins_from_cells(cells, aligned, resolution, n_bins):
+    """`cells` (rows, n_bins * resolution) into bins; only the `aligned` columns count,
+    and bins with none have no letters."""
     # Stretches of PEAK_WIDTH bases first: a bin's peak is its worst stretch.
-    n_sub = len(positions) // PEAK_WIDTH
+    sub = letter_counts(cells, aligned, PEAK_WIDTH)
     per_bin = resolution // PEAK_WIDTH
-    shape = (n_rows, n_sub, PEAK_WIDTH)
-    valid = aligned.astype(np.float64)[None, :]
-    count = valid.reshape(1, n_sub, PEAK_WIDTH).sum(axis=2)
-    rgb_sum = (CELL_RGB[cells] * valid[..., None]).reshape(*shape, 3).sum(axis=2)
-    non_gap = (((cells & 7) != GAP_SYMBOL) * valid).reshape(shape).sum(axis=2)
-    mismatches = (((cells & MISMATCH_BIT) > 0) * valid).reshape(shape).sum(axis=2)
 
     def per(a):
         return a.reshape(a.shape[0], n_bins, per_bin, *a.shape[2:])
 
-    blank, zero = _blank(n_rows, n_bins)
-    total = per(count).sum(axis=2)
-    has = np.broadcast_to(total > 0, zero.shape)
-    mean = np.where(has[..., None], per(rgb_sum).sum(axis=2) / np.maximum(total, 1)[..., None], blank)
-    bin_non_gap = per(non_gap).sum(axis=2)
-    rate = np.divide(per(mismatches).sum(axis=2), bin_non_gap, out=zero.copy(), where=bin_non_gap > 0)
-    fraction = np.divide(bin_non_gap, np.broadcast_to(total, zero.shape), out=zero.copy(), where=has)
-
-    sub_rate = np.divide(mismatches, non_gap, out=np.zeros(non_gap.shape), where=non_gap > 0)
-    sub_mean = rgb_sum / np.maximum(count, 1)[..., None]
+    counts = per(sub).sum(axis=2)
+    mean = summary(counts)[0]
+    sub_mean, _, sub_rate = summary(sub)
     # Rounded as a stored level's peak alpha is, so ties break the same way.
     worst = np.rint(per(sub_rate) * 255).argmax(axis=2)
     peak_rate = np.take_along_axis(per(sub_rate), worst[..., None], axis=2)[..., 0]
     peak_rgb = np.take_along_axis(per(sub_mean), worst[..., None, None], axis=2)[:, :, 0]
     peak_rgb = np.where((peak_rate > 0)[..., None], peak_rgb, mean)
-    return _pack(mean, peak_rgb, peak_rate, fraction, rate)
+    return _pack(counts, peak_rgb, peak_rate)
 
 
 def _reference_from_level(f, reference, rows, resolution, child_resolution, start_bin, n_bins):
     """Bins of `resolution` reference bases from the stored level `child_resolution`.
-    Child bins are cut where reference bins start, and the pieces are weighted by how
-    many columns they hold."""
+    Child bins are cut where reference bins start, and each piece gets its child's
+    letters in proportion to how many columns it holds."""
     n_rows = len(rows)
     positions = np.minimum(np.arange(start_bin, start_bin + n_bins + 1) * resolution, reference.length)
     edges = reference.column_edges(positions)
-    mean, zero = _blank(n_rows, n_bins)
+    counts = np.zeros((n_rows, n_bins, len(LETTERS)))
+    peak_rate = np.zeros((n_rows, n_bins))
     if edges[0] == edges[-1]:
-        return _pack(mean, mean, zero, zero, zero)
+        return _pack(counts, summary(counts)[0], peak_rate)
 
     first_child = int(edges[0] // child_resolution)
     last_child = int(-(-edges[-1] // child_resolution))
@@ -276,18 +319,13 @@ def _reference_from_level(f, reference, rows, resolution, child_resolution, star
     bin_of = np.searchsorted(edges, starts, side="right") - 1
 
     level = Level(f, child_resolution)
-    mean_c = _read_rows(level["mean"], rows, first_child, last_child)[:, child].astype(np.float64)
-    peak_c = _read_peak_rows(level, rows, first_child, last_child)[:, child]
-    stats_c = _read_rows(level["stats"], rows, first_child, last_child)[:, child].astype(np.float64) / 255
+    shares_c = _read_rows(level["letters"], rows, first_child, last_child)[:, child].astype(np.float64) / 255
+    peak_c = _read_rows(level["peak"], rows, first_child, last_child)[:, child]
 
     groups = np.flatnonzero(np.diff(np.concatenate([[-1], bin_of])) != 0)
     bins = bin_of[groups]
-    w = lengths[None, :]
-    total = np.add.reduceat(lengths, groups)
-    mean_sum = np.add.reduceat(mean_c * w[..., None], groups, axis=1)
-    non_gap_c = stats_c[..., 0] * w
-    non_gap = np.add.reduceat(non_gap_c, groups, axis=1)
-    mismatch = np.add.reduceat(stats_c[..., 1] * non_gap_c, groups, axis=1)
+    counts[:, bins] = np.add.reduceat(shares_c * lengths[None, :, None], groups, axis=1)
+    mean = summary(counts)[0]
 
     # The worst stretch is the worst of the pieces'; ties go to the first, as argmax.
     index_bits = 1 << 24
@@ -295,18 +333,12 @@ def _reference_from_level(f, reference, rows, resolution, child_resolution, star
     key = alpha * index_bits + (index_bits - 1 - np.arange(len(starts)))[None, :]
     best = index_bits - 1 - (np.maximum.reduceat(key, groups, axis=1) % index_bits)
 
-    mean[:, bins] = mean_sum / total[None, :, None]
-    peak_rate = zero.copy()
     peak_rate[:, bins] = np.take_along_axis(alpha, best, axis=1) / 255
     picked = np.take_along_axis(peak_c[..., :3], best[..., None], axis=1).astype(np.float64)
     peak_rgb = mean.copy()
     # No mismatch anywhere: nothing to emphasise, so the peak is the mean.
     peak_rgb[:, bins] = np.where((peak_rate[:, bins] > 0)[..., None], picked, mean[:, bins])
-    rate = zero.copy()
-    rate[:, bins] = np.divide(mismatch, non_gap, out=np.zeros(non_gap.shape), where=non_gap > 0)
-    fraction = zero.copy()
-    fraction[:, bins] = non_gap / total[None, :]
-    return _pack(mean, peak_rgb, peak_rate, fraction, rate)
+    return _pack(counts, peak_rgb, peak_rate)
 
 
 def _tile(path, z, x, row_block, sort_key, in_reference=False):
@@ -369,28 +401,29 @@ def _tile(path, z, x, row_block, sort_key, in_reference=False):
             tile["kind"] = "raw"
             tile["data"] = _b64(padded(_reference_from_cells(f, reference, rows, 1, start_bin, valid_bins)))
             return tile
-        stored = [r for r in file_resolutions(f) if 4 <= r <= resolution // 4]
+        stored = [r for r in stored_resolutions(f) if r <= resolution // 4]
         if stored and resolution > EXACT_RESOLUTION:
             data = _reference_from_level(f, reference, rows, resolution, stored[-1], start_bin, valid_bins)
         else:
             data = _reference_from_cells(f, reference, rows, resolution, start_bin, valid_bins)
         tile["kind"] = "overview"
-        for name in ("mean", "peak", "stats"):
+        for name in ("letters", "peak"):
             tile[name] = _b64(padded(data[name]))
         return tile
 
     if resolution == 1:
         tile["kind"] = "raw"
         tile["data"] = _b64(padded(_read_rows(f[dataset_path(1, "raw")], rows, start_bin, stop_bin)))
+    elif resolution not in stored_resolutions(f):
+        tile["kind"] = "overview"
+        data = _columns_from_cells(f, rows, resolution, start_bin, valid_bins, columns)
+        for name in ("letters", "peak"):
+            tile[name] = _b64(padded(data[name]))
     else:
         group = Level(f, resolution)
         tile["kind"] = "overview"
-        # mean is sent as RGB; the track adds the constant alpha.
-        data = {name: _read_rows(group[name], rows, start_bin, stop_bin) for name in group}
-        if "peak" not in data:
-            data["peak"] = peak_of(data["mean"], data["stats"])
-        for name in ("mean", "peak", "stats"):
-            tile[name] = _b64(padded(data[name]))
+        for name in ("letters", "peak"):
+            tile[name] = _b64(padded(_read_rows(group[name], rows, start_bin, stop_bin)))
     return tile
 
 
@@ -425,8 +458,9 @@ def tiles(path, tile_ids):
     return out
 
 
-def tile_functions(path):
+def tile_functions(path, genome=None):
+    """`genome`: added to the tileset info; see tileset_info."""
     return {
-        "tileset_info": lambda: tileset_info(path),
+        "tileset_info": lambda: tileset_info(path, genome),
         "tiles": lambda tile_ids: tiles(path, tile_ids),
     }

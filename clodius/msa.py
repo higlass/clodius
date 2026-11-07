@@ -13,15 +13,11 @@ their way around it (``alignment`` stands in for a chromosome name)::
                                (rows, columns) uint8 cell bytes: low 3 bits symbol,
                                bit 3 = differs from the column's consensus
     resolutions/<r>/values/alignment
-                               (rows, bins, 3) uint8 mean RGB of the cells in each bin
+                               (rows, bins, 10) uint8 letter counts of each bin, as
+                               shares of its columns out of 255, in LETTERS order
     resolutions/<r>/peak/alignment
                                (rows, bins, 4) uint8 RGB of the bin's worst 4-column
-                               stretch, A = that stretch's mismatch rate. Not stored at
-                               r = 4, where each bin is its own worst stretch: see
-                               ``peak_of``
-    resolutions/<r>/stats/alignment
-                               (rows, bins, 2) uint8 non-gap fraction and mismatch
-                               rate, for tooltips
+                               stretch, A = that stretch's mismatch rate
     reference/                 attrs: name (e.g. hg38.chr22), species, row, length.
                                Where the reference sequence (the first sequence of the
                                first block) sits in the alignment, as runs of
@@ -32,34 +28,47 @@ their way around it (``alignment`` stands in for a chromosome name)::
                                Reference bases in no block, and columns where the
                                reference has a gap, are in no run.
 
-for every resolution r = 4, 16, 64, ... up to the first one whose 256 bins span the
-whole alignment. Unlike multivec, arrays are rows first, (rows, bins, ...), because
-that is how the track's tiles are laid out, and levels step 4x rather than 2x.
+for every resolution r = 64, 256, ... up to the first one whose 256 bins span the
+whole alignment. The track also zooms through r = 4 and 16 (``resolutions``), but
+those are not stored: they were two thirds of the file, and a tile of them is
+averaged from at most 4096 columns of cells as it is served. Files from before this
+change store them, and the tile server uses them if they are there.
 
-Colors are the track's palette (``src/palette.js`` in higlass-msa); the two must
-change together.
+Every dataset is gzip compressed: about twice as small as lzf on alignment data, and
+a tile's read is still a few milliseconds.
 
-Each level is the exact average of the level below it, four bins at a time, so
-zooming out is a downsample of what the raw level shows. Means are kept as uint8, so
-each level adds at most half a unit of rounding.
+Unlike multivec, arrays are rows first, (rows, bins, ...), because that is how the
+track's tiles are laid out, and levels step 4x rather than 2x.
+
+Letter counts are all a client needs: the track colors a bin with the mean of its
+letters' colors and the sequence logo stacks the letters of all rows. Only the peak
+can't be had from them. Peak colors are the track's palette (``src/palette.js`` in
+higlass-msa, as is the letter order); the two must change together.
+
+Each level is the exact sum of the level below it, four bins at a time, so zooming
+out is a downsample of what the raw level shows. Shares are kept as uint8, so each
+level adds at most half a unit of rounding.
 """
 
+import contextlib
+import gzip
 import json
 import logging
 import math
 import os.path as op
 import shutil
+import subprocess
 
 import h5py
 import numpy as np
 
 logger = logging.getLogger(__name__)
 
-FORMAT = "higlass-msa/2"
+FORMAT = "higlass-msa/3"
 CHROM = "alignment"
 #: Where each field of a level lives under resolutions/<r>/. The raw cells are level
-#: 1's values, the mean color every coarser level's.
-FIELD_GROUPS = {"raw": "values", "mean": "values", "peak": "peak", "stats": "stats"}
+#: 1's values, the letter counts every coarser level's.
+FIELD_GROUPS = {"raw": "values", "letters": "values", "peak": "peak"}
 
 
 def dataset_path(resolution, field):
@@ -67,12 +76,12 @@ def dataset_path(resolution, field):
 
 
 class Level:
-    """The fields of one resolution, by name: level["mean"] is its mean-color array."""
+    """The fields of one resolution, by name: level["letters"] is its letter counts."""
 
     def __init__(self, f, resolution):
         self.f = f
         self.resolution = resolution
-        self.fields = [n for n in ("mean", "peak", "stats") if dataset_path(resolution, n) in f]
+        self.fields = [n for n in ("letters", "peak") if dataset_path(resolution, n) in f]
 
     def __getitem__(self, field):
         return self.f[dataset_path(self.resolution, field)]
@@ -85,14 +94,26 @@ class Level:
 
 
 def file_resolutions(f):
-    return sorted(int(r) for r in f["resolutions"])
+    """Every resolution the file serves, stored or not."""
+    return resolutions(int(f["info"].attrs["columns"]))
+
+
+def stored_resolutions(f):
+    """The coarser-than-raw resolutions whose arrays are in the file."""
+    return sorted(int(r) for r in f["resolutions"] if int(r) > 1)
 
 
 def row_names(f):
     return json.loads(f["info"]["row_infos"][()])
+
+
 TILE_BINS = 256
 BLOCK_ROWS = 256
 PEAK_WIDTH = 4
+
+#: The finest stored level; finer ones are averaged from the cells when served.
+FIRST_STORED = 64
+COMPRESSION = {"compression": "gzip", "compression_opts": 6}
 
 SYMBOLS = "ACGTN-"
 GAP_SYMBOL = 5
@@ -124,6 +145,18 @@ MISMATCH_RGB = [
 #: RGB of every possible cell byte (16 = 8 symbols x matches / differs).
 CELL_RGB = np.array(MATCH_RGB + MISMATCH_RGB, dtype=np.float64)
 
+#: The letters a bin counts: the bases where they match their column's consensus, N,
+#: gap, then the bases where they differ. Each is a cell byte; LETTER_BYTES[k] is the
+#: byte of letter k.
+LETTERS = ["A", "C", "G", "T", "N", "-", "A*", "C*", "G*", "T*"]
+LETTER_BYTES = np.array([0, 1, 2, 3, 4, 5, 8, 9, 10, 11])
+GAP_LETTER = 5
+MISMATCH_LETTERS = slice(6, 10)
+LETTER_RGB = CELL_RGB[LETTER_BYTES]
+#: Cell byte -> letter. Nothing else is ever stored; anything that were is a gap.
+LETTER_OF_CELL = np.full(16, GAP_LETTER, dtype=np.uint8)
+LETTER_OF_CELL[LETTER_BYTES] = np.arange(len(LETTERS))
+
 #: ASCII -> symbol code. Anything that is not a base or a gap is N.
 SYMBOL_OF_ASCII = np.full(256, 4, dtype=np.uint8)
 for _code, _chars in enumerate(["Aa", "Cc", "Gg", "Tt"]):
@@ -145,10 +178,31 @@ def species_of(src):
     return src.split(".", 1)[0]
 
 
+@contextlib.contextmanager
+def _open_maf(path):
+    """A MAF file, plain or gzipped (``.gz``, as UCSC ships them). gzip is read by
+    the system's gzip in another process: faster than Python's, and in parallel."""
+    if not str(path).endswith(".gz"):
+        with open(path, "rb") as handle:
+            yield handle
+        return
+    if shutil.which("gzip") is None:
+        with gzip.open(path, "rb") as handle:
+            yield handle
+        return
+    proc = subprocess.Popen(["gzip", "-dc", str(path)], stdout=subprocess.PIPE, bufsize=1 << 20)
+    try:
+        yield proc.stdout
+    finally:
+        proc.stdout.close()
+        proc.kill()
+        proc.wait()
+
+
 def _maf_blocks(path):
     """Yield each alignment block as a list of (src, start, strand, src_size, text)."""
     block = []
-    with open(path, "rb") as handle:
+    with _open_maf(path) as handle:
         for line in handle:
             if line.startswith(b"s "):
                 parts = line.split()
@@ -238,7 +292,7 @@ class ReferenceRuns:
             {"name": self.name, "species": species_of(self.name), "row": 0, "length": int(self.length)}
         )
         for name, data in zip(("ref_start", "column_start", "length"), self.arrays()):
-            group.create_dataset(name, data=data, compression="lzf", chunks=True if len(data) else None)
+            group.create_dataset(name, data=data, chunks=True if len(data) else None, **COMPRESSION)
 
 
 def _with_consensus(cells):
@@ -291,64 +345,66 @@ def _valid_columns(resolution, start_bin, n_bins, columns):
     return np.clip(columns - starts, 0, resolution).astype(np.float64)
 
 
+def letter_counts(cells, valid, width):
+    """How many of each letter (rows, columns // width, len(LETTERS)) the `cells`
+    (rows, columns) hold in each stretch of `width` columns. Columns where `valid`
+    (columns,) is False are not counted."""
+    n_rows, n_columns = cells.shape
+    letters = LETTER_OF_CELL[cells]
+    out = np.zeros((n_rows, n_columns // width, len(LETTERS)))
+    for k in range(len(LETTERS)):
+        out[..., k] = ((letters == k) & valid).reshape(n_rows, -1, width).sum(axis=2)
+    return out
+
+
+def summary(counts):
+    """Mean color (..., 3), non-gap fraction and mismatch rate of bins from their letter
+    counts (..., len(LETTERS)), in any unit. A bin with no letters looks like a gap."""
+    total = counts.sum(axis=-1)
+    has = total > 0
+    mean = np.where(has[..., None], counts @ LETTER_RGB / np.maximum(total, 1e-12)[..., None], CELL_RGB[GAP_SYMBOL])
+    non_gap = total - counts[..., GAP_LETTER]
+    mismatches = counts[..., MISMATCH_LETTERS].sum(axis=-1)
+    rate = np.divide(mismatches, non_gap, out=np.zeros(total.shape), where=non_gap > 1e-12)
+    fraction = np.divide(non_gap, total, out=np.zeros(total.shape), where=has)
+    return mean, fraction, rate
+
+
+def counts_of(level, rows, start, stop, columns):
+    """Letter counts of stored bins: shares times the columns `columns` they cover."""
+    return level["letters"][rows, start:stop].astype(np.float64) / 255 * columns
+
+
 def _level_from_raw(raw, n_rows, columns, start, stop):
-    """Bins of PEAK_WIDTH columns, averaged straight from the cells."""
+    """Bins of PEAK_WIDTH columns, counted straight from the cells."""
     cells = raw[:, start:stop]
     width = cells.shape[1]
     padded = math.ceil(width / PEAK_WIDTH) * PEAK_WIDTH
-    valid = np.zeros((1, padded), dtype=np.float64)
-    valid[0, :width] = 1
-    rgb = np.zeros((n_rows, padded, 3), dtype=np.float64)
-    rgb[:, :width] = CELL_RGB[cells]
-    symbol = np.full((n_rows, padded), GAP_SYMBOL, dtype=np.uint8)
-    symbol[:, :width] = cells & 7
-    differs = np.zeros((n_rows, padded), dtype=bool)
-    differs[:, :width] = (cells & MISMATCH_BIT) > 0
-
-    bins = padded // PEAK_WIDTH
-    shape = (n_rows, bins, PEAK_WIDTH)
-    count = valid.reshape(1, bins, PEAK_WIDTH).sum(axis=2)
-    mean = (rgb * valid[..., None]).reshape(*shape, 3).sum(axis=2) / count[..., None]
-    non_gap = ((symbol != GAP_SYMBOL) & (valid > 0)).reshape(shape).sum(axis=2)
-    mismatches = differs.reshape(shape).sum(axis=2)
-    rate = np.divide(mismatches, non_gap, out=np.zeros(non_gap.shape), where=non_gap > 0)
-    return _pack(mean, mean, rate, non_gap / count, rate)
+    valid = np.zeros(padded, dtype=bool)
+    valid[:width] = True
+    all_cells = np.full((n_rows, padded), GAP_SYMBOL, dtype=np.uint8)
+    all_cells[:, :width] = cells
+    counts = letter_counts(all_cells, valid, PEAK_WIDTH)
+    mean, _, rate = summary(counts)
+    return _pack(counts, mean, rate)
 
 
-def peak_of(mean, stats):
-    """The peak of a level that stores none: its bins are PEAK_WIDTH wide, so a bin is
-    its own worst stretch. RGB is the mean and A is the mismatch rate."""
-    return np.concatenate([mean, stats[..., 1:2]], axis=-1)
-
-
-def _read_peak(group, rows, start, stop):
-    if "peak" in group:
-        return group["peak"][rows, start:stop]
-    return peak_of(group["mean"][rows, start:stop], group["stats"][rows, start:stop])
-
-
-def _level_from_child(child, n_rows, columns, child_resolution, start_bin, stop_bin):
-    """Four child bins per bin. `start_bin` and `stop_bin` count child bins."""
-    mean_c = child["mean"][:, start_bin:stop_bin].astype(np.float64)
-    peak_c = _read_peak(child, slice(None), start_bin, stop_bin).astype(np.float64)
-    stats_c = child["stats"][:, start_bin:stop_bin].astype(np.float64) / 255
+def _level_from_child(child, n_rows, columns, child_resolution, start_bin, stop_bin, offset=0):
+    """Four child bins per bin. `start_bin` and `stop_bin` count child bins; `child`'s
+    arrays start at child bin `offset` (a level held in memory for one chunk)."""
+    a, b = start_bin - offset, stop_bin - offset
     n_child = stop_bin - start_bin
     padded = math.ceil(n_child / 4) * 4
-    if padded != n_child:
-        pad = ((0, 0), (0, padded - n_child), (0, 0))
-        mean_c, peak_c, stats_c = (np.pad(a, pad) for a in (mean_c, peak_c, stats_c))
-
     weight = np.zeros(padded)
     weight[:n_child] = _valid_columns(child_resolution, start_bin, n_child, columns)
-    bins = padded // 4
-    w = weight.reshape(1, bins, 4)
-    total = w.sum(axis=2)
+    counts_c = np.zeros((n_rows, padded, len(LETTERS)))
+    counts_c[:, :n_child] = counts_of(child, slice(None), a, b, weight[None, :n_child, None])
+    peak_c = np.zeros((n_rows, padded, 4))
+    peak_c[:, :n_child] = child["peak"][:, a:b]
 
-    mean = (mean_c.reshape(n_rows, bins, 4, 3) * w[..., None]).sum(axis=2) / total[..., None]
-    non_gap_c = stats_c[..., 0].reshape(n_rows, bins, 4) * w
-    mismatch_c = stats_c[..., 1].reshape(n_rows, bins, 4) * non_gap_c
-    non_gap = non_gap_c.sum(axis=2)
-    rate = np.divide(mismatch_c.sum(axis=2), non_gap, out=np.zeros(non_gap.shape), where=non_gap > 0)
+    bins = padded // 4
+    counts = counts_c.reshape(n_rows, bins, 4, len(LETTERS)).sum(axis=2)
+    mean = summary(counts)[0]
 
     # The worst 4-column stretch of the bin is the worst of its children's. Ties go to
     # the first child, as argmax does.
@@ -359,30 +415,30 @@ def _level_from_child(child, n_rows, columns, child_resolution, start_bin, stop_
     # No mismatch anywhere: there is nothing to emphasise, so the peak is the mean.
     none = peak_rate == 0
     peak_rgb[none] = mean[none]
-    return _pack(mean, peak_rgb, peak_rate, non_gap / total, rate)
+    return _pack(counts, peak_rgb, peak_rate)
 
 
-def _pack(mean, peak_rgb, peak_rate, non_gap_fraction, rate):
+def _pack(counts, peak_rgb, peak_rate):
+    """A level's stored fields from letter counts (rows, bins, len(LETTERS)) and the
+    peak. Bins with no letters at all keep all-zero shares."""
     to_byte = lambda a: np.clip(np.rint(a), 0, 255).astype(np.uint8)  # noqa: E731
+    total = counts.sum(axis=-1, keepdims=True)
+    shares = np.divide(255 * counts, total, out=np.zeros(counts.shape), where=total > 0)
     return {
-        "mean": to_byte(mean),
+        "letters": to_byte(shares),
         "peak": np.concatenate([to_byte(peak_rgb), to_byte(255 * peak_rate)[..., None]], axis=2),
-        "stats": np.stack([to_byte(255 * non_gap_fraction), to_byte(255 * rate)], axis=2),
     }
 
 
 def _create_level(out, resolution, n_rows, n_bins):
     chunk_rows = min(n_rows, BLOCK_ROWS)
-    # The finest level's peak is its mean plus its rate, both stored anyway, and it is
-    # the largest level: leaving it out saves 4 of every 9 bytes there.
-    fields = (("mean", 3), ("stats", 2)) if resolution == PEAK_WIDTH else (("mean", 3), ("peak", 4), ("stats", 2))
-    for name, depth in fields:
+    for name, depth in (("letters", len(LETTERS)), ("peak", 4)):
         out.create_dataset(
             dataset_path(resolution, name),
             shape=(n_rows, n_bins, depth),
             dtype=np.uint8,
             chunks=(chunk_rows, min(n_bins, TILE_BINS), depth),
-            compression="lzf",
+            **COMPRESSION,
         )
     return Level(out, resolution)
 
@@ -396,11 +452,11 @@ def _write_header(out, names, columns):
     chroms.create_dataset("length", data=np.array([columns], dtype=np.int64))
 
 
-#: Stored bytes per alignment cell before compression: 1 raw, 5/4 at resolution 4,
-#: then 9 bytes per bin for every coarser level, a geometric series summing to 3/4.
-BYTES_PER_CELL = 1 + 5 / 4 + 3 / 4
-#: lzf leaves about half of it on alignment data; assume a bit worse.
-COMPRESSED_FRACTION = 0.6
+#: Stored bytes per alignment cell before compression: 1 raw, then 14 bytes per bin
+#: from resolution 64 up, a geometric series summing to 14/64 * 4/3.
+BYTES_PER_CELL = 1 + 14 / 64 * 4 / 3
+#: gzip leaves about a tenth of it on chr22 of the UCSC 100-way alignment; assume worse.
+COMPRESSED_FRACTION = 0.2
 #: Never leave the disk with less than this.
 DISK_MARGIN = 10 * 2**30
 
@@ -434,7 +490,7 @@ def build_msa(maf_path, output_path, chunk_columns=1 << 18, check_space=True):
             shape=(n_rows, columns),
             dtype=np.uint8,
             chunks=(min(n_rows, BLOCK_ROWS), min(columns, TILE_BINS)),
-            compression="lzf",
+            **COMPRESSION,
         )
         reference = ReferenceRuns()
         _write_raw(maf_path, out, row_of, n_rows, columns, chunk_columns, reference)
@@ -444,26 +500,40 @@ def build_msa(maf_path, output_path, chunk_columns=1 << 18, check_space=True):
             # Only reference coordinates need the table; columns work without it.
             logger.warning("no reference table: %s", ex)
 
-        # Chunks are whole multiples of 4 bins, so no bin straddles two chunks.
+        stored = [r for r in levels if r >= FIRST_STORED]
+        if not stored:
+            return {"rows": n_rows, "columns": columns, "resolutions": levels}
+        # The first stored level, from the cells through the unstored levels, one chunk
+        # at a time. Chunks are whole multiples of its bins, so no bin straddles two.
+        step = max(1, chunk_columns // FIRST_STORED) * FIRST_STORED
+        first = _create_level(out, FIRST_STORED, n_rows, math.ceil(columns / FIRST_STORED))
+        raw = out[dataset_path(1, "raw")]
+        for start in range(0, columns, step):
+            stop = min(columns, start + step)
+            level, resolution = _level_from_raw(raw, n_rows, columns, start, stop), PEAK_WIDTH
+            while resolution < FIRST_STORED:
+                offset = start // resolution
+                level = _level_from_child(
+                    level, n_rows, columns, resolution, offset, offset + level["letters"].shape[1], offset
+                )
+                resolution *= 4
+            for name, data in level.items():
+                first[name][:, start // FIRST_STORED : start // FIRST_STORED + data.shape[1]] = data
+        logger.info("resolution %d: %d bins", FIRST_STORED, first["letters"].shape[1])
+
+        # Coarser levels from the one before, four bins at a time.
+        previous = first
         step = (chunk_columns // 4) * 4
-        previous = None
-        for resolution in levels[1:]:
+        for resolution in stored[1:]:
             n_bins = math.ceil(columns / resolution)
             group = _create_level(out, resolution, n_rows, n_bins)
-            if previous is None:
-                for start in range(0, columns, step):
-                    stop = min(columns, start + step)
-                    level = _level_from_raw(out[dataset_path(1, "raw")], n_rows, columns, start, stop)
-                    for name in group:
-                        group[name][:, start // 4 : start // 4 + level[name].shape[1]] = level[name]
-            else:
-                child_bins = previous["mean"].shape[1]
-                child_resolution = resolution // 4
-                for start in range(0, child_bins, step):
-                    stop = min(child_bins, start + step)
-                    level = _level_from_child(previous, n_rows, columns, child_resolution, start, stop)
-                    for name, data in level.items():
-                        group[name][:, start // 4 : start // 4 + data.shape[1]] = data
+            child_bins = previous["letters"].shape[1]
+            child_resolution = resolution // 4
+            for start in range(0, child_bins, step):
+                stop = min(child_bins, start + step)
+                level = _level_from_child(previous, n_rows, columns, child_resolution, start, stop)
+                for name, data in level.items():
+                    group[name][:, start // 4 : start // 4 + data.shape[1]] = data
             previous = group
             logger.info("resolution %d: %d bins", resolution, n_bins)
     return {"rows": n_rows, "columns": columns, "resolutions": levels}

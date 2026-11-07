@@ -1,19 +1,23 @@
 import base64
+import gzip
 
 import h5py
 import numpy as np
 import pytest
 
 from clodius.msa import (
-    CELL_RGB,
     GAP_SYMBOL,
+    LETTER_OF_CELL,
+    LETTERS,
     MISMATCH_BIT,
     build_msa,
     dataset_path,
     file_resolutions,
     add_reference,
     row_names,
+    stored_resolutions,
 )
+from clodius import msa
 from clodius.tiles import msa as ctm
 
 # Three species over two blocks; "dog" is missing from the second block, and the
@@ -84,23 +88,56 @@ def test_raw_cells_and_consensus(built):
     assert raw[2, 4] == 4
 
 
-def test_levels_are_averages_of_the_raw_cells(wide):
+def decode(tile, name, dtype=np.uint8):
+    return np.frombuffer(base64.b64decode(tile[name]), dtype=dtype)
+
+
+def true_shares(cells):
+    """Letter shares out of 255 of each row of `cells` (rows, columns), exactly."""
+    counts = np.stack([(LETTER_OF_CELL[cells] == k).sum(axis=1) for k in range(len(LETTERS))], axis=-1)
+    total = counts.sum(axis=-1, keepdims=True)
+    return np.divide(255.0 * counts, total, out=np.zeros(counts.shape), where=total > 0)
+
+
+def letters_of(tile, rows):
+    return decode(tile, "letters").reshape(rows, 256, len(LETTERS))
+
+
+def test_levels_are_counts_of_the_raw_cells(wide):
     with h5py.File(wide) as f:
         raw = f[dataset_path(1, "raw")][:]
         columns = raw.shape[1]
         assert file_resolutions(f) == [1, 4, 16, 64]
+        assert stored_resolutions(f) == [64]
         assert columns % 64 != 0
-        for resolution in file_resolutions(f)[1:]:
-            mean = f[dataset_path(resolution, "mean")][:]
-            for b in range(mean.shape[1]):
-                cells = raw[:, b * resolution : (b + 1) * resolution]
-                truth = CELL_RGB[cells].mean(axis=1)
-                assert np.abs(mean[:, b] - truth).max() <= 1, (resolution, b)
-            assert mean.shape[1] == -(-columns // resolution)
+        stored = f[dataset_path(64, "letters")][:]
+    assert stored.shape[1:] == (-(-columns // 64), len(LETTERS))
+    # Stored or counted as served, every level holds the letters of its cells. Shares
+    # are rounded once per level: 4 and 16 straight from the cells, 64 through two
+    # levels in memory.
+    for z, resolution, tolerance in [(2, 4, 0.5), (1, 16, 0.5), (0, 64, 1.5)]:
+        for x in range(-(-columns // (resolution * 256))):
+            (_, tile) = ctm.tiles(wide, [f"x.{z}.{x}.0.u"])[0]
+            letters = letters_of(tile, raw.shape[0])
+            for i in range(tile["validBins"]):
+                b = x * 256 + i
+                truth = true_shares(raw[:, b * resolution : (b + 1) * resolution])
+                assert np.abs(letters[:, i] - truth).max() <= tolerance + 1e-9, (resolution, b)
+                if resolution == 64:
+                    assert (letters[:, i] == stored[:, b]).all()
 
 
-def decode(tile, name, dtype=np.uint8):
-    return np.frombuffer(base64.b64decode(tile[name]), dtype=dtype)
+def test_summary_of_letters():
+    # Two matching A, one differing C, one gap.
+    counts = np.zeros(len(LETTERS))
+    counts[[LETTERS.index("A"), LETTERS.index("C*"), LETTERS.index("-")]] = [2, 1, 1]
+    mean, fraction, rate = msa.summary(counts)
+    expected = (2 * msa.CELL_RGB[0] + msa.CELL_RGB[1 | MISMATCH_BIT] + msa.CELL_RGB[GAP_SYMBOL]) / 4
+    assert np.allclose(mean, expected)
+    assert fraction == 0.75 and np.isclose(rate, 1 / 3)
+    # No letters at all looks like a gap.
+    mean, fraction, rate = msa.summary(np.zeros(len(LETTERS)))
+    assert (mean == msa.CELL_RGB[GAP_SYMBOL]).all() and fraction == 0 and rate == 0
 
 
 def test_tiles(wide):
@@ -113,14 +150,15 @@ def test_tiles(wide):
     data = decode(raw_tile, "data").reshape(rows, 256)
     with h5py.File(wide) as f:
         assert (data == f[dataset_path(1, "raw")][:, 256:512]).all()
-        mean = f[dataset_path(64, "mean")][:]
+        letters = f[dataset_path(64, "letters")][:]
     assert overview["kind"] == "overview" and overview["resolution"] == 64
     assert overview["validBins"] == -(-columns // 64)
-    tile_mean = decode(overview, "mean").reshape(rows, 256, 3)
-    assert (tile_mean[:, : overview["validBins"]] == mean).all()
-    assert (tile_mean[:, overview["validBins"] :] == 0).all()
+    tile_letters = letters_of(overview, rows)
+    assert (tile_letters[:, : overview["validBins"]] == letters).all()
+    assert (tile_letters[:, overview["validBins"] :] == 0).all()
     assert decode(overview, "peak").size == rows * 256 * 4
-    assert decode(overview, "stats").size == rows * 256 * 2
+    assert set(overview) >= {"letters", "peak"} and not {"mean", "stats"} & set(overview)
+    assert info["letters"] == LETTERS
 
 
 def test_sorted_tiles_follow_the_order(built):
@@ -144,15 +182,31 @@ def test_bad_ids_are_errors(built):
 
 
 def test_finest_level_peak_is_mean_and_rate(wide):
+    rows = ctm.tileset_info(wide)["shape"][0]
     with h5py.File(wide) as f:
-        assert dataset_path(4, "peak") not in f and dataset_path(16, "peak") in f
-        mean, stats = f[dataset_path(4, "mean")][:], f[dataset_path(4, "stats")][:]
-    rows = mean.shape[0]
-    # z = 2 is resolution 4 when the levels are 1, 4, 16, 64.
+        raw = f[dataset_path(1, "raw")][:, : 256 * 4]
+    # z = 2 is resolution 4 when the levels are 1, 4, 16, 64: each bin is its own
+    # worst stretch, so its peak is its mean color and mismatch rate.
     (_, tile) = ctm.tiles(wide, ["x.2.0.0.u"])[0]
-    peak = decode(tile, "peak").reshape(rows, 256, 4)
-    assert (peak[:, :, :3] == mean[:, :256]).all()
-    assert (peak[:, :, 3] == stats[:, :256, 1]).all()
+    peak = decode(tile, "peak").reshape(rows, 256, 4).astype(np.float64)
+    for b in range(tile["validBins"]):
+        cells = raw[:, b * 4 : (b + 1) * 4]
+        mean, _, rate = msa.summary(true_shares(cells))
+        assert np.abs(peak[:, b, :3] - mean).max() <= 0.5 + 1e-9
+        assert np.abs(peak[:, b, 3] - 255 * rate).max() <= 0.5 + 1e-9
+
+
+def test_gzipped_maf(tmp_path, wide):
+    maf = tmp_path / "wide.maf.gz"
+    plain = wide.replace(".msa.h5", ".maf")
+    with open(plain, "rb") as src, gzip.open(maf, "wb") as dst:
+        dst.write(src.read())
+    out = tmp_path / "from_gz.msa.h5"
+    build_msa(str(maf), str(out), chunk_columns=1000)
+    with h5py.File(wide) as a, h5py.File(out) as b:
+        for path in (dataset_path(1, "raw"), dataset_path(64, "letters"), dataset_path(64, "peak")):
+            assert (a[path][:] == b[path][:]).all()
+        assert b[dataset_path(1, "raw")].compression == "gzip"
 
 
 def test_multivec_style_names(wide):
@@ -160,8 +214,8 @@ def test_multivec_style_names(wide):
         assert f["info"].attrs["tile-size"] == 256
         assert list(f["chroms"]["name"][:]) == [b"alignment"]
         assert int(f["chroms"]["length"][0]) == f["info"].attrs["columns"]
-        assert set(f["resolutions"]) == {"1", "4", "16", "64"}
-        assert set(f["resolutions/16"]) == {"values", "peak", "stats"}
+        assert set(f["resolutions"]) == {"1", "64"}
+        assert set(f["resolutions/64"]) == {"values", "peak"}
 
 
 @pytest.fixture(scope="module")
@@ -230,43 +284,44 @@ def test_reference_tiles(with_reference):
     assert (data[:, cols >= 0] == raw[:, cols[cols >= 0]]).all()
     assert (data[:, cols < 0] == GAP_SYMBOL).all()
 
-    def truth(positions):
-        cols = column_of[positions]
-        cols = cols[cols >= 0]
-        return CELL_RGB[raw[:, cols]].mean(axis=1) if len(cols) else None
-
-    # Up to EXACT_RESOLUTION: the mean of the aligned bases' cells.
+    # Up to EXACT_RESOLUTION: the letters of the aligned bases' cells; none where
+    # no base of the bin is aligned.
     for z, resolution in [(2, 4), (1, 16), (0, 64)]:
         (_, tile) = ctm.tiles(path, [f"x.{z}.0.0.u.r"])[0]
         assert tile["resolution"] == resolution
-        mean = decode(tile, "mean").reshape(rows, 256, 3)
+        letters = letters_of(tile, rows)
         for b in range(tile["validBins"]):
-            expected = truth(np.arange(b * resolution, min((b + 1) * resolution, len(column_of))))
-            if expected is None:
-                assert (mean[:, b] == CELL_RGB[GAP_SYMBOL]).all()
-            else:
-                assert np.abs(mean[:, b] - expected).max() <= 0.5 + 1e-9, (resolution, b)
+            cols = column_of[np.arange(b * resolution, min((b + 1) * resolution, len(column_of)))]
+            expected = true_shares(raw[:, cols[cols >= 0]])
+            assert np.abs(letters[:, b] - expected).max() <= 0.5 + 1e-9, (resolution, b)
 
 
-def test_reference_tiles_from_a_stored_level(with_reference, monkeypatch):
+def test_reference_tiles_from_a_stored_level(with_reference, monkeypatch, tmp_path):
     """Past EXACT_RESOLUTION, each stored bin counts by how many of its columns fall
-    between the reference bin's first aligned base and the next bin's."""
-    path, _, column_of = with_reference
+    between the reference bin's first aligned base and the next bin's. Built storing
+    every level, as files from before FIRST_STORED were, which must still serve."""
+    _, maf, column_of = with_reference
+    monkeypatch.setattr(msa, "FIRST_STORED", 4)
+    path = str(tmp_path / "all_levels.msa.h5")
+    build_msa(maf, path, chunk_columns=500)
+    with h5py.File(path) as f:
+        assert stored_resolutions(f) == [4, 16, 64]
     monkeypatch.setattr(ctm, "EXACT_RESOLUTION", 4)
     (_, tile) = ctm.tiles(path, ["x.1.0.0.u.r"])[0]
     assert tile["resolution"] == 16
     with h5py.File(path) as f:
-        child = f[dataset_path(4, "mean")][:].astype(np.float64)
+        child = f[dataset_path(4, "letters")][:].astype(np.float64)
     rows = child.shape[0]
-    mean = decode(tile, "mean").reshape(rows, 256, 3)
+    letters = letters_of(tile, rows)
     edges = ctm._reference(path).column_edges(np.minimum(np.arange(257) * 16, len(column_of)))
     for b in range(tile["validBins"]):
         if edges[b] == edges[b + 1]:
-            assert (mean[:, b] == CELL_RGB[GAP_SYMBOL]).all()
+            assert (letters[:, b] == 0).all()
             continue
         columns = np.arange(edges[b], edges[b + 1])
-        expected = child[:, columns // 4].mean(axis=1)
-        assert np.abs(mean[:, b] - expected).max() <= 0.5 + 1e-9, b
+        counts = child[:, columns // 4].sum(axis=1)
+        expected = 255 * counts / counts.sum(axis=-1, keepdims=True)
+        assert np.abs(letters[:, b] - expected).max() <= 0.5 + 1e-9, b
 
 
 def test_reference_sort_and_errors(with_reference):
@@ -287,3 +342,31 @@ def test_no_reference_table_without_a_clean_reference(wide):
     assert "reference" not in ctm.tileset_info(wide)
     assert "error" in ctm.tiles(wide, ["x.0.0.0.u.r"])[0][1]
     assert "error" in ctm.tiles(wide, ["x.order.c0.r"])[0][1]
+
+
+def test_genome_offset(with_reference, wide):
+    path, _, column_of = with_reference
+    length = len(column_of)
+    assert ctm.reference_species(path) == "ref"
+    assert ctm.reference_species(wide) is None
+    genome = [("chr0", 1000), ("chr1", length), ("chr2", 50)]
+    assert ctm.genome_offset(path, genome) == 1000
+    assert ctm.genome_offset(path, [("chr1", length)]) == 0
+    with pytest.raises(ValueError, match="6,000 bases long in the alignment .* but 5,999 in ref's"):
+        ctm.genome_offset(path, [("chr1", length - 1)], assembly="ref")
+    with pytest.raises(ValueError, match="not in"):
+        ctm.genome_offset(path, [("chr2", length)])
+    with pytest.raises(ValueError, match="no reference table"):
+        ctm.genome_offset(wide, genome)
+
+
+def test_genome_is_only_added_to_the_info(with_reference):
+    path, _, _ = with_reference
+    genome = {"assembly": "ref", "chrom": "chr1", "offset": 1000}
+    plain = ctm.tileset_info(path)
+    assert "genome" not in plain
+    with_genome = ctm.tile_functions(path, genome)["tileset_info"]()
+    assert with_genome == {**plain, "genome": genome}
+    # Tiles are the same either way.
+    ids = ["x.3.1.0.u.r", "x.2.0.0.u"]
+    assert ctm.tile_functions(path, genome)["tiles"](ids) == ctm.tiles(path, ids)

@@ -1,9 +1,11 @@
 Unreleased
 
 - Add `clodius aggregate msa`: turn a MAF alignment into one HDF5 file
-  (`higlass-msa/2`, multivec-style names) with raw cells and every 4x zoom level
-  (mean color, worst 4-column stretch, non-gap and mismatch stats), each the exact
-  average of the level below
+  (`higlass-msa/3`, multivec-style names) with raw cells and every 4x zoom level
+  (letter counts per row and bin, and the worst 4-column stretch), each the exact
+  sum of the level below. Overview tiles send the letter counts, from which the
+  track draws the alignment and a sequence logo; `higlass-msa/2` files must be
+  rebuilt
 - Add a reference run table to MSA files mapping reference (e.g. hg38) positions to
   alignment columns, and `clodius.msa.add_reference` to add it without a rebuild
 - Add `clodius.tiles.msa`: tiles by `z.x.rowBlock.sortKey`, rows sorted by the symbol
