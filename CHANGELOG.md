@@ -10,6 +10,9 @@ Unreleased
   alignment columns, and `clodius.msa.add_reference` to add it without a rebuild
 - Add `clodius.tiles.msa`: tiles by `z.x.rowBlock.sortKey`, rows sorted by the symbol
   at a column, and tiles in reference coordinates with a trailing `.r`
+- Add `clodius.tiles.msa.genome_offset` and `tile_functions(path, genome)`: where an
+  MSA's reference chromosome sits in its genome, reported in the tileset info so the
+  track can line the alignment up with whole-genome tracks
 - Add a3m multiple sequence alignment tile support (`clodius.tiles.a3m`)
 - Fall back to pairwise alignment against the first sequence when `clustalo` is not
   installed in `generate_pwm_from_sequences`
