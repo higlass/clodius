@@ -13,6 +13,10 @@ a UCSC multiz file) instead of alignment columns: ``x`` and the sort key's numbe
 count reference bases, columns where the reference has a gap are left out, and
 reference bases in no block are blank. ``order.c<position>.r`` is the same for orders.
 
+``logo_tile_functions`` serves the alignment's sequence logo as multivec tiles
+``z.x`` (rows -ACGT), adding up the same cells and letter counts over all rows, for a
+plain ``sequence-logo`` track.
+
 ``genome_offset`` finds where the reference chromosome starts in its genome's
 chromsizes; ``tile_functions(path, genome)`` reports that in the tileset info, and
 the track then lines the alignment up with that genome's other tracks.
@@ -35,6 +39,7 @@ from clodius.msa import (
     BLOCK_ROWS,
     FORMAT,
     GAP_SYMBOL,
+    LETTER_OF_CELL,
     LETTERS,
     PEAK_WIDTH,
     TILE_BINS,
@@ -341,7 +346,9 @@ def _reference_from_level(f, reference, rows, resolution, child_resolution, star
     return _pack(counts, peak_rgb, peak_rate)
 
 
-def _tile(path, z, x, row_block, sort_key, in_reference=False):
+def _tile_arrays(path, z, x, row_block, sort_key, in_reference=False):
+    """A tile's fields and its arrays (unpadded, `validBins` wide), or an error and
+    None. `_tile` sends them; the sequence logo adds them up."""
     f = _open(path)
     columns = int(f["info"].attrs["columns"])
     n_rows = int(f["info"].attrs["rows"])
@@ -349,14 +356,14 @@ def _tile(path, z, x, row_block, sort_key, in_reference=False):
     if in_reference:
         reference = _reference(path)
         if reference is None:
-            return {"error": "This file has no reference table (see clodius.msa.add_reference)"}
+            return {"error": "This file has no reference table (see clodius.msa.add_reference)"}, None
         descending = reference.resolutions[::-1]
         extent = reference.length
     else:
         descending = file_resolutions(f)[::-1]
         extent = columns
     if not 0 <= z < len(descending):
-        return {"error": "Zoom level out of range"}
+        return {"error": "Zoom level out of range"}, None
     resolution = descending[z]
     start_column = x * resolution * TILE_BINS
     first_row = row_block * BLOCK_ROWS
@@ -365,12 +372,12 @@ def _tile(path, z, x, row_block, sort_key, in_reference=False):
     start_bin = x * TILE_BINS
     valid_bins = min(TILE_BINS, n_bins - start_bin)
     if height <= 0 or valid_bins <= 0 or x < 0:
-        return {"error": "Tile out of range"}
+        return {"error": "Tile out of range"}, None
 
     try:
         column = _sort_column(path, sort_key, reference)
     except ValueError as ex:
-        return {"error": str(ex)}
+        return {"error": str(ex)}, None
     rows = np.arange(first_row, first_row + height)
     if column is not None:
         rows = _row_order(path, column)[first_row : first_row + height]
@@ -389,41 +396,36 @@ def _tile(path, z, x, row_block, sort_key, in_reference=False):
     }
     stop_bin = start_bin + valid_bins
 
-    def padded(data):
-        # Tiles are always TILE_BINS wide; the shader ignores the bins past validBins.
-        if valid_bins == TILE_BINS:
-            return data
-        pad = [(0, 0), (0, TILE_BINS - valid_bins)] + [(0, 0)] * (data.ndim - 2)
-        return np.pad(data, pad)
-
     if in_reference:
         if resolution == 1:
             tile["kind"] = "raw"
-            tile["data"] = _b64(padded(_reference_from_cells(f, reference, rows, 1, start_bin, valid_bins)))
-            return tile
+            return tile, {"data": _reference_from_cells(f, reference, rows, 1, start_bin, valid_bins)}
         stored = [r for r in stored_resolutions(f) if r <= resolution // 4]
         if stored and resolution > EXACT_RESOLUTION:
             data = _reference_from_level(f, reference, rows, resolution, stored[-1], start_bin, valid_bins)
         else:
             data = _reference_from_cells(f, reference, rows, resolution, start_bin, valid_bins)
         tile["kind"] = "overview"
-        for name in ("letters", "peak"):
-            tile[name] = _b64(padded(data[name]))
-        return tile
+        return tile, data
 
     if resolution == 1:
         tile["kind"] = "raw"
-        tile["data"] = _b64(padded(_read_rows(f[dataset_path(1, "raw")], rows, start_bin, stop_bin)))
-    elif resolution not in stored_resolutions(f):
-        tile["kind"] = "overview"
-        data = _columns_from_cells(f, rows, resolution, start_bin, valid_bins, columns)
-        for name in ("letters", "peak"):
-            tile[name] = _b64(padded(data[name]))
-    else:
-        group = Level(f, resolution)
-        tile["kind"] = "overview"
-        for name in ("letters", "peak"):
-            tile[name] = _b64(padded(_read_rows(group[name], rows, start_bin, stop_bin)))
+        return tile, {"data": _read_rows(f[dataset_path(1, "raw")], rows, start_bin, stop_bin)}
+    tile["kind"] = "overview"
+    if resolution not in stored_resolutions(f):
+        return tile, _columns_from_cells(f, rows, resolution, start_bin, valid_bins, columns)
+    group = Level(f, resolution)
+    return tile, {name: _read_rows(group[name], rows, start_bin, stop_bin) for name in ("letters", "peak")}
+
+
+def _tile(path, z, x, row_block, sort_key, in_reference=False):
+    tile, arrays = _tile_arrays(path, z, x, row_block, sort_key, in_reference)
+    if arrays is None:
+        return tile
+    for name, data in arrays.items():
+        # Tiles are always TILE_BINS wide; the shader ignores the bins past validBins.
+        pad = [(0, 0), (0, TILE_BINS - data.shape[1])] + [(0, 0)] * (data.ndim - 2)
+        tile[name] = _b64(np.pad(data, pad))
     return tile
 
 
@@ -456,6 +458,106 @@ def tiles(path, tile_ids):
         except (ValueError, IndexError) as ex:
             out.append((tile_id, {"error": str(ex)}))
     return out
+
+
+#: Rows of a sequence logo tile: the multivec DNA alphabet. N is left out.
+LOGO_LETTERS = ["-", "A", "C", "G", "T"]
+#: Logo row of each of LETTERS (A C G T N - A* C* G* T*); matching and differing
+#: bases alike, -1 for N.
+_LOGO_ROW_OF_LETTER = [1, 2, 3, 4, -1, 0, 1, 2, 3, 4]
+
+
+def _logo_counts(arrays, valid_bins):
+    """(len(LOGO_LETTERS), TILE_BINS) letters of all rows of one tile's arrays: cells
+    at the raw level, letter shares (in rows' worth) above it."""
+    if "data" in arrays:
+        letters = LETTER_OF_CELL[arrays["data"]]
+        counts = np.stack([(letters == k).sum(axis=0) for k in range(len(LETTERS))], axis=-1)
+    else:
+        counts = arrays["letters"].astype(np.float64).sum(axis=0) / 255
+    dense = np.zeros((len(LOGO_LETTERS), TILE_BINS))
+    for k, row in enumerate(_LOGO_ROW_OF_LETTER):
+        if row >= 0:
+            dense[row, :valid_bins] += counts[:valid_bins, k]
+    return dense
+
+
+def logo_tileset_info(path, genome=None):
+    """Tileset info of the alignment's sequence logo, as multivec: rows -ACGT, one
+    column per bin. With a `genome` offset (see tileset_info) x is the reference
+    placed in its genome, as the MSA track places itself, so the logo lines up with
+    whole-genome tracks."""
+    if genome and genome.get("error"):
+        return {"error": genome["error"]}
+    info = tileset_info(path)
+    offset = genome.get("offset") if genome else None
+    if offset is not None:
+        reference = info["reference"]
+        resolutions, start, length = reference["resolutions"], offset, reference["length"]
+        max_width = reference["max_width"]
+    else:
+        resolutions, start, length, max_width = info["resolutions"], 0, info["shape"][1], info["max_width"]
+    return {
+        "resolutions": resolutions,
+        "bins_per_dimension": TILE_BINS,
+        "tile_size": TILE_BINS,
+        "min_pos": [start],
+        "max_pos": [start + length],
+        "max_width": max_width,
+        "shape": [len(LOGO_LETTERS), TILE_BINS],
+        "row_infos": LOGO_LETTERS,
+        "coordinates": "reference" if offset is not None else "alignment",
+        "datatype": "sequence_logo",
+    }
+
+
+def logo_tiles(path, tile_ids, genome=None):
+    """Sequence logo tiles ``<uuid>.<z>.<x>``: per bin, the letters of all rows, from
+    the same cells and letter counts as the MSA's tiles. ``dense`` is float32, rows
+    -ACGT first; raw-level bins count cells, coarser ones count rows' worth of letters
+    (only proportions matter to a logo)."""
+    in_reference = bool(genome) and genome.get("offset") is not None
+    n_rows = int(_open(path)["info"].attrs["rows"])
+    out = []
+    for tile_id in tile_ids:
+        try:
+            z, x = (int(p) for p in tile_id.split(".")[1:3])
+        except ValueError:
+            out.append((tile_id, {"error": f"Bad tile id {tile_id}"}))
+            continue
+        dense = np.zeros((len(LOGO_LETTERS), TILE_BINS))
+        error = None
+        for row_block in range(-(-n_rows // BLOCK_ROWS)):
+            tile, arrays = _tile_arrays(path, z, x, row_block, None, in_reference)
+            if arrays is None:
+                error = tile
+                break
+            dense += _logo_counts(arrays, tile["validBins"])
+        if error is not None:
+            out.append((tile_id, error))
+            continue
+        # Only gaps means nothing is aligned there (a reference base in no block):
+        # no letters, as coarser levels have none.
+        dense[:, dense[1:].sum(axis=0) == 0] = 0
+        out.append(
+            (
+                tile_id,
+                {
+                    "dense": _b64(dense.astype(np.float32).ravel()),
+                    "dtype": "float32",
+                    "shape": [len(LOGO_LETTERS), TILE_BINS],
+                },
+            )
+        )
+    return out
+
+
+def logo_tile_functions(path, genome=None):
+    """Tile functions of the alignment's sequence logo; `genome` as for tile_functions."""
+    return {
+        "tileset_info": lambda: logo_tileset_info(path, genome),
+        "tiles": lambda tile_ids: logo_tiles(path, tile_ids, genome),
+    }
 
 
 def tile_functions(path, genome=None):

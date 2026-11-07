@@ -13,6 +13,9 @@ Unreleased
 - Add `clodius.tiles.msa.genome_offset` and `tile_functions(path, genome)`: where an
   MSA's reference chromosome sits in its genome, reported in the tileset info so the
   track can line the alignment up with whole-genome tracks
+- Add `clodius.tiles.msa.logo_tile_functions`: an MSA's sequence logo as multivec
+  tiles (rows -ACGT) for a plain `sequence-logo` track, counted from the same cells
+  and letter counts as the MSA tiles, and placed in the genome with a `genome` offset
 - Add a3m multiple sequence alignment tile support (`clodius.tiles.a3m`)
 - Fall back to pairwise alignment against the first sequence when `clustalo` is not
   installed in `generate_pwm_from_sequences`

@@ -370,3 +370,65 @@ def test_genome_is_only_added_to_the_info(with_reference):
     # Tiles are the same either way.
     ids = ["x.3.1.0.u.r", "x.2.0.0.u"]
     assert ctm.tile_functions(path, genome)["tiles"](ids) == ctm.tiles(path, ids)
+
+
+def logo_dense(tile):
+    assert tile["dtype"] == "float32" and tile["shape"] == [5, 256]
+    return decode(tile, "dense", np.float32).reshape(5, 256)
+
+
+def logo_truth(cells):
+    """-ACGT counts of each column of `cells` (rows, columns)."""
+    letters = LETTER_OF_CELL[cells]
+    rows_of = {"-": ["-"], "A": ["A", "A*"], "C": ["C", "C*"], "G": ["G", "G*"], "T": ["T", "T*"]}
+    return np.stack(
+        [sum((letters == LETTERS.index(name)).sum(axis=0) for name in names) for names in rows_of.values()]
+    )
+
+
+def test_logo_tiles_count_the_cells(wide):
+    info = ctm.logo_tileset_info(wide)
+    assert info["row_infos"] == ["-", "A", "C", "G", "T"] and info["shape"] == [5, 256]
+    assert info["resolutions"] == [1, 4, 16, 64] and info["min_pos"] == [0]
+    with h5py.File(wide) as f:
+        raw = f[dataset_path(1, "raw")][:]
+    # z = 3 is resolution 1: counts of the cells of every row.
+    (_, tile) = ctm.logo_tiles(wide, ["x.3.1"])[0]
+    dense = logo_dense(tile)
+    assert (dense[:, :256] == logo_truth(raw[:, 256:512])).all()
+    # Coarser: rows' worth of letters, from the shares of every row of the bin.
+    for z, resolution in [(2, 4), (0, 64)]:
+        (_, tile) = ctm.logo_tiles(wide, [f"x.{z}.0"])[0]
+        dense = logo_dense(tile)
+        valid = -(-raw.shape[1] // resolution)
+        for b in range(min(valid, 256)):
+            cells = raw[:, b * resolution : (b + 1) * resolution]
+            expected = logo_truth(cells).sum(axis=1) / cells.shape[1]
+            assert np.abs(dense[:, b] - expected).max() <= raw.shape[0] * 1.5 / 255 + 1e-6, (resolution, b)
+        assert (dense[:, valid:] == 0).all()
+
+
+def test_logo_in_a_genome(with_reference):
+    path, _, column_of = with_reference
+    genome = {"assembly": "ref", "chrom": "chr1", "offset": 1000}
+    info = ctm.logo_tile_functions(path, genome)["tileset_info"]()
+    assert info["min_pos"] == [1000] and info["max_pos"] == [1000 + len(column_of)]
+    assert info["coordinates"] == "reference"
+    # Tiles count from the chromosome's start, as HiGlass counts them from min_pos.
+    with h5py.File(path) as f:
+        raw = f[dataset_path(1, "raw")][:]
+    (_, tile) = ctm.logo_tiles(path, ["x.3.1"], genome)[0]
+    cols = column_of[256:512]
+    cells = np.full((raw.shape[0], 256), GAP_SYMBOL, dtype=np.uint8)
+    cells[:, cols >= 0] = raw[:, cols[cols >= 0]]
+    expected = logo_truth(cells)
+    # Reference bases in no block have no letters.
+    expected[:, cols < 0] = 0
+    assert (logo_dense(tile) == expected).all()
+
+
+def test_logo_errors(with_reference):
+    path, _, _ = with_reference
+    assert ctm.logo_tileset_info(path, {"assembly": "ref", "error": "nope"}) == {"error": "nope"}
+    assert "error" in ctm.logo_tiles(path, ["x.9.0"])[0][1]
+    assert "error" in ctm.logo_tiles(path, ["x.zz.0"])[0][1]
