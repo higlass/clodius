@@ -1,5 +1,7 @@
 Unreleased
 
+- Add the `msa` (`.msa.h5`) and `csv` filetypes to `clodius.utils.FILETYPES`, so
+  `infer_filetype` and `infer_datatype` recognize them
 - Add `clodius aggregate msa`: turn a MAF alignment into one HDF5 file
   (`higlass-msa/3`, multivec-style names) with raw cells and every 4x zoom level
   (letter counts per row and bin, and the worst 4-column stretch), each the exact
