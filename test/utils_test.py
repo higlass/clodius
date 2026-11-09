@@ -18,6 +18,10 @@ def test_infer_filetype():
     assert cu.infer_filetype("blah.bam") == "bam"
     assert cu.infer_filetype("blah.bed.bgz") == "bedfile"
     assert cu.infer_filetype("blah.bed") == "bedfile"
+    assert cu.infer_filetype("chr22.msa.h5") == "msa"
+    # Only an aggregated alignment is an msa, not any HDF5 file.
+    assert cu.infer_filetype("blah.h5") is None
+    assert cu.infer_filetype("alignment.csv") == "csv"
 
 
 def test_infer_datatype():
@@ -25,6 +29,8 @@ def test_infer_datatype():
     assert cu.infer_datatype("cooler") == "matrix"
     assert cu.infer_datatype("bedfile") == "bedlike"
     assert cu.infer_datatype("bam") == "reads"
+    assert cu.infer_datatype("msa") == "msa"
+    assert cu.infer_datatype("csv") == "reads"
 
 
 def test_abs2genome_fn():

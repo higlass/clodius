@@ -55,6 +55,16 @@ FILETYPES = {
         "extensions": [".htime"],
         "datatypes": ["time-interval"],
     },
+    "msa": {
+        "description": "Multiple sequence alignment (clodius aggregate msa)",
+        "extensions": [".msa.h5"],
+        "datatypes": ["msa"],
+    },
+    "csv": {
+        "description": "CSV format",
+        "extensions": [".csv"],
+        "datatypes": ["reads", "sequence_logo"],
+    },
 }
 
 
