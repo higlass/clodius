@@ -47,7 +47,7 @@ FILETYPES = {
     },
     "multivec": {
         "description": "Multi-sample vector file",
-        "extensions": [".multivec"],
+        "extensions": [".multivec", ".mv5"],
         "datatypes": ["multivec"],
     },
     "time-interval-json": {

@@ -1,5 +1,6 @@
 Unreleased
 
+- Recognize `.mv5` files as `multivec` in `infer_filetype`
 - Add the `msa` (`.msa.h5`) and `csv` filetypes to `clodius.utils.FILETYPES`, so
   `infer_filetype` and `infer_datatype` recognize them
 - Add `clodius aggregate msa`: turn a MAF alignment into one HDF5 file
