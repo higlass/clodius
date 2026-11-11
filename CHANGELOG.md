@@ -1,5 +1,10 @@
 Unreleased
 
+- Store the reference genome's chromosomes in MSA files (`reference/chroms`, as in
+  multivec files): those of the assembly the reference is named after, or
+  `clodius aggregate msa --assembly` / `--chromsizes-filename`. Add
+  `clodius.tiles.msa.genome_chromsizes`, which falls back to an assembly's negspy
+  chromosomes for files without them
 - Recognize `.mv5` files as `multivec` in `infer_filetype`
 - Add the `msa` (`.msa.h5`) and `csv` filetypes to `clodius.utils.FILETYPES`, so
   `infer_filetype` and `infer_datatype` recognize them

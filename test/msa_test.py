@@ -1,5 +1,6 @@
 import base64
 import gzip
+import shutil
 
 import h5py
 import numpy as np
@@ -358,6 +359,46 @@ def test_genome_offset(with_reference, wide):
         ctm.genome_offset(path, [("chr2", length)])
     with pytest.raises(ValueError, match="no reference table"):
         ctm.genome_offset(wide, genome)
+
+
+def test_default_chromsizes_put_chrm_after_chry():
+    chromsizes = msa.assembly_chromsizes("hg38")
+    names = [name for name, _ in chromsizes]
+    assert names[22:25] == ["chrX", "chrY", "chrM"]
+    assert sum(length for _, length in chromsizes[:24]) == 3088269832
+    assert msa.assembly_chromsizes("not-an-assembly") is None
+
+
+def test_genome_chromsizes(with_reference, tmp_path):
+    path, _, column_of = with_reference
+    # "ref" is no assembly negspy knows, so nothing was stored when it was built.
+    assert ctm.genome_chromsizes(path, "not-an-assembly") is None
+    assert ctm.genome_chromsizes(path, "hg38") == msa.assembly_chromsizes("hg38")
+
+    copy = tmp_path / "stored.h5"
+    shutil.copy(path, copy)
+    genome = [("chr0", 1000), ("chr1", len(column_of))]
+    with h5py.File(copy, "r+") as f:
+        chroms = f["reference"].create_group("chroms")
+        chroms.create_dataset("name", data=np.array([c for c, _ in genome], dtype="S"))
+        chroms.create_dataset("length", data=np.array([n for _, n in genome], dtype=np.int64))
+    # What the file holds wins over the assembly's.
+    assert ctm.genome_chromsizes(str(copy), "hg38") == genome
+    assert ctm.genome_offset(str(copy), ctm.genome_chromsizes(str(copy), "hg38")) == 1000
+
+
+def test_build_stores_given_chromsizes(tmp_path):
+    maf = tmp_path / "a.maf"
+    maf.write_text("##maf version=1\na score=0\ns hg38.chrM 0 4 + 8 ACGT\ns other.c 0 4 + 4 ACGA\n\n")
+    out = tmp_path / "a.msa.h5"
+    build_msa(str(maf), str(out), check_space=False, chromsizes=[("chr1", 100), ("chrM", 8)])
+    assert ctm.genome_offset(str(out), ctm.genome_chromsizes(str(out), "hg38")) == 100
+
+    named = tmp_path / "b.msa.h5"
+    build_msa(str(maf), str(named), check_space=False)
+    with h5py.File(named) as f:
+        names = list(f["reference/chroms/name"][:])
+    assert names[:2] == [b"chr1", b"chr2"] and b"chrM" in names
 
 
 def test_genome_is_only_added_to_the_info(with_reference):

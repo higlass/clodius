@@ -27,6 +27,10 @@ their way around it (``alignment`` stands in for a chromosome name)::
     reference/length           (runs,) int64
                                Reference bases in no block, and columns where the
                                reference has a gap, are in no run.
+    reference/chroms/name, reference/chroms/length
+                               The chromosomes of the reference's genome, in order, as
+                               a multivec file's chroms. Absent if the genome isn't
+                               known when the file is made.
 
 for every resolution r = 64, 256, ... up to the first one whose 256 bins span the
 whole alignment. The track also zooms through r = 4 and 16 (``resolutions``), but
@@ -51,6 +55,7 @@ level adds at most half a unit of rounding.
 """
 
 import contextlib
+import functools
 import gzip
 import json
 import logging
@@ -226,6 +231,19 @@ def scan_maf(path):
     return list(rows), columns
 
 
+@functools.lru_cache(maxsize=32)
+def assembly_chromsizes(assembly):
+    """An assembly's ``(chrom, length)`` pairs in negspy's order, or None if negspy
+    doesn't know it."""
+    import negspy.coordinates as nc
+
+    try:
+        info = nc.get_chrominfo(assembly)
+    except FileNotFoundError:
+        return None
+    return [(chrom, int(info.chrom_lengths[chrom])) for chrom in info.chrom_order]
+
+
 class ReferenceRuns:
     """Collects where the reference sequence's bases sit in the alignment's columns.
 
@@ -283,16 +301,22 @@ class ReferenceRuns:
         if self.problem:
             raise ValueError(self.problem)
 
-    def write(self, out):
+    def write(self, out, chromsizes=None):
+        """`chromsizes`: the genome's ``(chrom, length)`` pairs; by default those of the
+        assembly the reference is named after, if negspy knows it."""
         self.check()
         if "reference" in out:
             del out["reference"]
         group = out.create_group("reference")
-        group.attrs.update(
-            {"name": self.name, "species": species_of(self.name), "row": 0, "length": int(self.length)}
-        )
+        species = species_of(self.name)
+        group.attrs.update({"name": self.name, "species": species, "row": 0, "length": int(self.length)})
         for name, data in zip(("ref_start", "column_start", "length"), self.arrays()):
             group.create_dataset(name, data=data, chunks=True if len(data) else None, **COMPRESSION)
+        chromsizes = chromsizes or assembly_chromsizes(species)
+        if chromsizes:
+            chroms = group.create_group("chroms")
+            chroms.create_dataset("name", data=np.array([c for c, _ in chromsizes], dtype="S"))
+            chroms.create_dataset("length", data=np.array([n for _, n in chromsizes], dtype=np.int64))
 
 
 def _with_consensus(cells):
@@ -465,8 +489,9 @@ def estimated_size(rows, columns):
     return int(rows * columns * BYTES_PER_CELL * COMPRESSED_FRACTION)
 
 
-def build_msa(maf_path, output_path, chunk_columns=1 << 18, check_space=True):
-    """Aggregate a MAF file into the HDF5 layout described in this module's docstring."""
+def build_msa(maf_path, output_path, chunk_columns=1 << 18, check_space=True, chromsizes=None):
+    """Aggregate a MAF file into the HDF5 layout described in this module's docstring.
+    `chromsizes` is the reference's genome, as for ReferenceRuns.write."""
     names, columns = scan_maf(maf_path)
     n_rows = len(names)
     row_of = {name: i for i, name in enumerate(names)}
@@ -495,7 +520,7 @@ def build_msa(maf_path, output_path, chunk_columns=1 << 18, check_space=True):
         reference = ReferenceRuns()
         _write_raw(maf_path, out, row_of, n_rows, columns, chunk_columns, reference)
         try:
-            reference.write(out)
+            reference.write(out, chromsizes)
         except ValueError as ex:
             # Only reference coordinates need the table; columns work without it.
             logger.warning("no reference table: %s", ex)
@@ -539,9 +564,10 @@ def build_msa(maf_path, output_path, chunk_columns=1 << 18, check_space=True):
     return {"rows": n_rows, "columns": columns, "resolutions": levels}
 
 
-def add_reference(maf_path, output_path):
+def add_reference(maf_path, output_path, chromsizes=None):
     """Add (or replace) the reference table of a file built from `maf_path`, without
-    rebuilding anything else. One pass over the MAF file."""
+    rebuilding anything else. One pass over the MAF file. `chromsizes` is the
+    reference's genome, as for ReferenceRuns.write."""
     reference = ReferenceRuns()
     column = 0
     for block in _maf_blocks(maf_path):
@@ -551,5 +577,5 @@ def add_reference(maf_path, output_path):
         columns = int(out["info"].attrs["columns"])
         if column != columns:
             raise ValueError(f"{maf_path} has {column} columns but {output_path} has {columns}")
-        reference.write(out)
+        reference.write(out, chromsizes)
     return {"name": reference.name, "length": int(reference.length), "runs": len(reference.arrays()[0])}

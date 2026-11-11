@@ -17,7 +17,8 @@ reference bases in no block are blank. ``order.c<position>.r`` is the same for o
 ``z.x`` (rows -ACGT), adding up the same cells and letter counts over all rows, for a
 plain ``sequence-logo`` track.
 
-``genome_offset`` finds where the reference chromosome starts in its genome's
+``genome_chromsizes`` gives the genome the file was built for, or an assembly's default
+chromosomes; ``genome_offset`` finds where the reference chromosome starts in such
 chromsizes; ``tile_functions(path, genome)`` reports that in the tileset info, and
 the track then lines the alignment up with that genome's other tracks.
 
@@ -45,6 +46,7 @@ from clodius.msa import (
     TILE_BINS,
     Level,
     _pack,
+    assembly_chromsizes,
     dataset_path,
     file_resolutions,
     letter_counts,
@@ -59,6 +61,9 @@ _lock = threading.Lock()
 #: In reference coordinates, bins up to this many bases are averaged from the cells
 #: (a tile reads about 256 x this many columns); coarser ones from a stored level.
 EXACT_RESOLUTION = 64
+
+#: The genome of a reference that doesn't name one.
+DEFAULT_ASSEMBLY = "hg38"
 
 
 @functools.lru_cache(maxsize=32)
@@ -126,7 +131,25 @@ def reference_species(path):
     """The reference's species (the assembly, ``hg38`` of ``hg38.chr22``), or None if
     the file has no reference table."""
     reference = _reference(path)
-    return reference.name.split(".", 1)[0] if reference is not None else None
+    if reference is None or "." not in reference.name:
+        return None
+    return reference.name.split(".", 1)[0]
+
+
+@functools.lru_cache(maxsize=32)
+def _stored_chromsizes(path):
+    f = _open(path)
+    if "reference/chroms" not in f:
+        return None
+    with _lock:
+        names, lengths = f["reference/chroms/name"][:], f["reference/chroms/length"][:]
+    return [(name.decode("ascii"), int(length)) for name, length in zip(names, lengths)]
+
+
+def genome_chromsizes(path, assembly):
+    """The ``(chrom, length)`` pairs of the alignment's genome: those stored in the
+    file, else `assembly`'s default ones, else None."""
+    return _stored_chromsizes(path) or assembly_chromsizes(assembly)
 
 
 def genome_offset(path, chromsizes, assembly=None):
