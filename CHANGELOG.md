@@ -1,5 +1,10 @@
 Unreleased
 
+- `clodius aggregate bedfile`: count zero-length intervals (start == end) toward
+  `--max-per-tile`. They used to all land in the top tile (14,000 of them in the GWAS
+  Catalog), making the most zoomed-out view slow to draw. Intervals that end just
+  past a tile boundary now also count toward that last tile. Rebuild affected beddb
+  files
 - Store the reference genome's chromosomes in MSA files (`reference/chroms`, as in
   multivec files): those of the assembly the reference is named after, or
   `clodius aggregate msa --assembly` / `--chromsizes-filename`. Add

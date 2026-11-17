@@ -695,50 +695,24 @@ def _bedfile(
             # try to place it in the highest zoom level and go down from there
             tile_width = tile_size * 2 ** (max_zoom - curr_zoom)
 
-            curr_pos = interval[0]
-            space_available = True
+            # every tile the interval overlaps; a zero-length interval
+            # (start == end) still takes up space in the tile holding its start
+            first_tile = math.floor(interval[0] / tile_width)
+            last_tile = math.floor((max(interval[1], interval[0] + 1) - 1) / tile_width)
+            tile_ids = [
+                "{}.{}".format(curr_zoom, t) for t in range(first_tile, last_tile + 1)
+            ]
 
             # check if there's space at this zoom level
-            while curr_pos < interval[1]:
-                curr_tile = math.floor(curr_pos / tile_width)
-                tile_id = "{}.{}".format(curr_zoom, curr_tile)
-
-                """
-                if interval[0] < 1000000:
-                    print('tile_id:', tile_id, tile_counts[tile_id], curr_zoom, 'interval:', interval)
-                """
-
-                # print(tile_id, "tile_counts[tile_id]", tile_counts[tile_id])
-                if tile_counts[tile_id] >= max_per_tile:
-                    space_available = False
-                    break
-
-                curr_pos += tile_width
+            space_available = all(
+                tile_counts[tile_id] < max_per_tile for tile_id in tile_ids
+            )
 
             # if there is, then fill it up
             if space_available:
-                curr_pos = interval[0]
-                while curr_pos < interval[1]:
-                    curr_tile = math.floor(curr_pos / tile_width)
-                    tile_id = "{}.{}".format(curr_zoom, curr_tile)
-
+                for tile_id in tile_ids:
                     tile_counts[tile_id] += 1
 
-                    """
-                    # increment tile counts for lower level tiles
-                    higher_zoom = curr_zoom + 1
-                    higher_tile = math.floor(higher_zoom / 2)
-
-                    while higher_zoom <= max_viewable_zoom:
-                        new_tile_id = '{}.{}'.format(higher_zoom, higher_tile)
-                        higher_zoom += 1
-                        higher_tile = math.floor(higher_tile / 2)
-                        tile_counts[new_tile_id] += 1
-                    """
-
-                    curr_pos += tile_width
-
-            if space_available:
                 # there's available space
                 value = uid_to_entry[interval[-1]]
 

@@ -272,3 +272,43 @@ def test_float_importance():
         ],
     )
     # TODO: Make assertions about result
+
+
+def test_zero_length_intervals_respect_max_per_tile():
+    """Intervals with start == end count toward max_per_tile like any other."""
+    tmpdir = tempfile.mkdtemp()
+    input_file = op.join(tmpdir, "points.bed")
+    output_file = op.join(tmpdir, "points.beddb")
+
+    with open(input_file, "w") as f:
+        for i in range(500):
+            pos = 1000000 + i * 1000
+            f.write(f"chr1\t{pos}\t{pos}\tp{i}\t{i}\n")
+
+    result = clt.CliRunner().invoke(
+        cca.bedfile,
+        [
+            input_file,
+            "--max-per-tile",
+            "20",
+            "--importance-column",
+            "5",
+            "--assembly",
+            "hg19",
+            "--output-file",
+            output_file,
+        ],
+    )
+    assert result.exit_code == 0, result.output
+
+    conn = sqlite3.connect(output_file)
+    counts = dict(
+        conn.execute("SELECT zoomLevel, COUNT(*) FROM intervals GROUP BY zoomLevel")
+    )
+    assert counts[0] == 20
+    assert sum(counts.values()) == 500
+
+    # the top tile holds the most important ones
+    rows = ctb.tiles(output_file, ["x.0.0"])[0][1]
+    assert len(rows) == 20
+    assert min(float(r["importance"]) for r in rows) == 480
