@@ -3,6 +3,7 @@ import sosqlite
 import apsw
 import logging
 
+import clodius.hidden_density as chd
 from clodius.utils import TILE_OPTIONS_CHAR
 
 logger = logging.getLogger(__name__)
@@ -21,6 +22,12 @@ def tileset_info(db_file):
         row = cursor.execute("SELECT * from tileset_info").fetchone()
 
         colnames = next(zip(*cursor.description))
+
+        has_hidden_density = bool(
+            cursor.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tile_density'"
+            ).fetchone()
+        )
 
     if "version" not in colnames:
         version = 1
@@ -50,9 +57,36 @@ def tileset_info(db_file):
             zip(row[3].split("\t"), [int(cs) for cs in row[4].split("\t")])
         ),
     }
+    if has_hidden_density:
+        # tiles with a trailing ".d" hold the counts of the intervals they hide
+        ts_info["hidden_density"] = {"bins": chd.HIDDEN_DENSITY_BINS}
     conn.close()
 
     return ts_info
+
+
+def hidden_density_tile(db_file, zoom, tile_x_pos):
+    """How many intervals a tile hides, in ``HIDDEN_DENSITY_BINS`` bins across it.
+
+    Returns ``{"hidden": [count, ...]}``, all zeros when the tile hides nothing or
+    the file predates hidden counts.
+    """
+    with apsw.Connection(
+        db_file, vfs=sovfs.name, flags=apsw.SQLITE_OPEN_READONLY
+    ) as conn:
+        cursor = conn.cursor()
+        try:
+            row = cursor.execute(
+                "SELECT counts FROM tile_density WHERE zoomLevel = ? AND tilePos = ?",
+                (zoom, tile_x_pos),
+            ).fetchone()
+        except apsw.SQLError:
+            row = None
+
+    if row is None:
+        return {"hidden": [0] * chd.HIDDEN_DENSITY_BINS}
+
+    return {"hidden": chd.decode(row[0])}
 
 
 def tiles(filepath, tile_ids):
@@ -79,6 +113,10 @@ def tiles(filepath, tile_ids):
 
         zoom = int(parts[1])
         xpos = int(parts[2])
+
+        if len(parts) > 3 and parts[3] == "d":
+            to_return += [(tile_id, hidden_density_tile(filepath, zoom, xpos))]
+            continue
 
         extra_zoom = 0
         new_rows = {}

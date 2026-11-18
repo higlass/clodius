@@ -312,3 +312,66 @@ def test_zero_length_intervals_respect_max_per_tile():
     rows = ctb.tiles(output_file, ["x.0.0"])[0][1]
     assert len(rows) == 20
     assert min(float(r["importance"]) for r in rows) == 480
+
+
+def test_hidden_density_tiles():
+    """Each tile stores how many intervals it leaves out, binned across the tile."""
+    tmpdir = tempfile.mkdtemp()
+    input_file = op.join(tmpdir, "points.bed")
+    output_file = op.join(tmpdir, "points.beddb")
+
+    with open(input_file, "w") as f:
+        for i in range(500):
+            pos = 1000000 + i * 1000
+            f.write(f"chr1\t{pos}\t{pos + 1}\tp{i}\t{i}\n")
+
+    result = clt.CliRunner().invoke(
+        cca.bedfile,
+        [
+            input_file,
+            "--max-per-tile",
+            "20",
+            "--importance-column",
+            "5",
+            "--assembly",
+            "hg19",
+            "--output-file",
+            output_file,
+        ],
+    )
+    assert result.exit_code == 0, result.output
+
+    info = ctb.tileset_info(output_file)
+    assert info["hidden_density"] == {"bins": 256}
+
+    tiles = dict(ctb.tiles(output_file, ["x.0.0.d", "x.0.1.d", "x.0.0"]))
+    hidden = tiles["x.0.0.d"]["hidden"]
+    assert len(hidden) == 256
+    # 20 of the 500 are shown in the top tile
+    assert sum(hidden) == 480
+    # all of them sit in the first 1.5 Mb of chr1, the first bin at this zoom
+    assert hidden[0] == 480
+    assert sum(tiles["x.0.1.d"]["hidden"]) == 0
+    assert len(tiles["x.0.0"]) == 20
+
+    # nothing is hidden once every interval is shown
+    max_zoom = info["max_zoom"]
+    assert sum(ctb.tiles(output_file, [f"x.{max_zoom}.0.d"])[0][1]["hidden"]) == 0
+
+
+def test_hidden_counts_spans_bins():
+    import clodius.hidden_density as chd
+
+    # one interval hidden at zoom 0 that covers bins 1-3, and one never shown
+    out = list(chd.hidden_counts([10, 5], [40, 5], [1, 99], 1, 2560, bins=256))
+    by_zoom = {(z, t): c for z, t, c in out}
+    # at zoom 0 a bin is 10 wide; zoom 1 bins are 5 wide
+    assert list(by_zoom[(0, 0)][:5]) == [1, 1, 1, 1, 0]
+    assert list(by_zoom[(1, 0)][:9]) == [0, 1, 0, 0, 0, 0, 0, 0, 0]
+
+
+def test_hidden_density_missing_table():
+    """Files built before hidden counts get all-zero density tiles."""
+    filename = "test/sample_data/gene_annotations.short.db"
+    assert "hidden_density" not in ctb.tileset_info(filename)
+    assert ctb.tiles(filename, ["x.0.0.d"])[0][1] == {"hidden": [0] * 256}

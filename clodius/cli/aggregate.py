@@ -5,6 +5,7 @@ from . import cli
 
 import click
 import clodius.chromosomes as cch
+import clodius.hidden_density as chd
 import clodius.multivec as cmv
 import clodius.array as ct
 import collections as col
@@ -688,6 +689,8 @@ def _bedfile(
     print("max_per_tile:", max_per_tile)
 
     tile_counts = col.defaultdict(int)
+    # the zoom level at which each interval (by uid) first appears
+    placed_zooms = {}
 
     for interval in sorted_intervals:
         # go through each interval from most important to least
@@ -747,11 +750,23 @@ def _bedfile(
                 )
 
                 counter += 1
+                placed_zooms[interval[-1]] = curr_zoom
                 break
 
             curr_zoom += 1
 
         curr_zoom = 0
+
+    # how many intervals each tile leaves out, so tracks can show where zooming
+    # in reveals more
+    chd.store(
+        conn,
+        [i[0] for i in intervals],
+        [i[1] for i in intervals],
+        [placed_zooms.get(i[-1], max_viewable_zoom + 1) for i in intervals],
+        max_viewable_zoom,
+        tile_size * 2**max_zoom,
+    )
     conn.commit()
     return True
 

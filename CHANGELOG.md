@@ -1,5 +1,10 @@
 Unreleased
 
+- Store, for each beddb tile, how many intervals it leaves out in 256 bins across
+  the tile (`tile_density` table, `clodius.hidden_density`), so tracks can mark
+  where zooming in shows more. `tileset_info` lists `hidden_density` for such files
+  and `tiles()` serves the counts for tile ids with a trailing `.d`
+  (`{"hidden": [...]}`). Rebuild a beddb file to add them
 - `clodius aggregate bedfile`: count zero-length intervals (start == end) toward
   `--max-per-tile`. They used to all land in the top tile (14,000 of them in the GWAS
   Catalog), making the most zoomed-out view slow to draw. Intervals that end just
