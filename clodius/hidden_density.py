@@ -101,3 +101,48 @@ def store(conn, starts, ends, placed_zooms, max_zoom, max_width,
 def decode(blob):
     """The counts stored for one tile, as a list of ints."""
     return np.frombuffer(zlib.decompress(blob), dtype="<u4").tolist()
+
+
+def has_table(conn):
+    return bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tile_density'"
+        ).fetchone()
+    )
+
+
+def add_to_beddb(db_file, overwrite=False):
+    """Add hidden counts to an existing beddb file, in place.
+
+    The counts come from the zoom level stored with each interval, so the file
+    doesn't need to be aggregated again. Intervals that aggregation dropped
+    altogether aren't in the file, so they aren't counted.
+
+    Returns
+    -------
+    added: bool
+        False if the file already had counts and ``overwrite`` is False.
+    """
+    import sqlite3
+
+    conn = sqlite3.connect(db_file)
+    try:
+        if has_table(conn):
+            if not overwrite:
+                return False
+            conn.execute("DROP TABLE tile_density")
+
+        row = conn.execute("SELECT * FROM tileset_info").fetchone()
+        max_zoom, max_width = int(row[6]), float(row[7])
+
+        rows = np.array(
+            conn.execute("SELECT startPos, endPos, zoomLevel FROM intervals").fetchall(),
+            dtype=np.int64,
+        ).reshape(-1, 3)
+
+        store(conn, rows[:, 0], rows[:, 1], rows[:, 2], max_zoom, max_width)
+        conn.commit()
+    finally:
+        conn.close()
+
+    return True

@@ -1,5 +1,9 @@
 Unreleased
 
+- Add `clodius convert beddb-hidden-density FILEPATH...` and
+  `clodius.hidden_density.add_to_beddb`, which add the hidden-interval counts to
+  existing beddb files in place, from the zoom level stored with each interval (no
+  re-aggregation). Files that already have them are skipped unless `--overwrite`
 - Store, for each beddb tile, how many intervals it leaves out in 256 bins across
   the tile (`tile_density` table, `clodius.hidden_density`), so tracks can mark
   where zooming in shows more. `tileset_info` lists `hidden_density` for such files

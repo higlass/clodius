@@ -375,3 +375,60 @@ def test_hidden_density_missing_table():
     filename = "test/sample_data/gene_annotations.short.db"
     assert "hidden_density" not in ctb.tileset_info(filename)
     assert ctb.tiles(filename, ["x.0.0.d"])[0][1] == {"hidden": [0] * 256}
+
+
+def test_backfill_hidden_density_matches_aggregation():
+    """Counts added to an existing file match the ones aggregation stores."""
+    import shutil
+    import clodius.cli.convert as ccc
+
+    tmpdir = tempfile.mkdtemp()
+    input_file = op.join(testdir, "sample_data", "geneAnnotationsExonsUnions.short.bed")
+    built = op.join(tmpdir, "built.beddb")
+
+    result = clt.CliRunner().invoke(
+        cca.bedfile,
+        [
+            input_file,
+            "--max-per-tile",
+            "20",
+            "--importance-column",
+            "5",
+            "--assembly",
+            "hg19",
+            "--output-file",
+            built,
+        ],
+    )
+    assert result.exit_code == 0, result.output
+
+    # a copy without the counts, as files built before them are
+    backfilled = op.join(tmpdir, "backfilled.beddb")
+    shutil.copy(built, backfilled)
+    conn = sqlite3.connect(backfilled)
+    conn.execute("DROP TABLE tile_density")
+    conn.commit()
+    conn.close()
+    assert "hidden_density" not in ctb.tileset_info(backfilled)
+
+    result = clt.CliRunner().invoke(
+        ccc.beddb_hidden_density, [backfilled]
+    )
+    assert result.exit_code == 0, result.output
+    assert "added hidden counts" in result.output
+    assert ctb.tileset_info(backfilled)["hidden_density"] == {"bins": 256}
+
+    def rows(path):
+        conn = sqlite3.connect(path)
+        out = conn.execute(
+            "SELECT zoomLevel, tilePos, counts FROM tile_density ORDER BY 1, 2"
+        ).fetchall()
+        conn.close()
+        return out
+
+    assert rows(backfilled) == rows(built)
+    assert len(rows(built)) > 0
+
+    # running it again leaves the file alone
+    result = clt.CliRunner().invoke(ccc.beddb_hidden_density, [backfilled])
+    assert "skipped" in result.output

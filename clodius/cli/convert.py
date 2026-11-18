@@ -859,3 +859,25 @@ def bamfile_to_multivec(filepath, index_filepath, output_file):
             output_file=output_file,
             tile_size=256,
         )
+
+
+@convert.command("beddb-hidden-density")
+@click.argument("filepaths", metavar="FILEPATH...", nargs=-1, required=True)
+@click.option(
+    "--overwrite",
+    is_flag=True,
+    help="Recompute the counts in files that already have them",
+)
+def beddb_hidden_density(filepaths, overwrite):
+    """Add the counts of intervals each tile leaves out to beddb files, in place.
+
+    Tracks use them to show where zooming in reveals more features. The counts come
+    from the files themselves, so nothing needs to be aggregated again.
+    """
+    import clodius.hidden_density as chd
+
+    for filepath in filepaths:
+        if chd.add_to_beddb(filepath, overwrite=overwrite):
+            click.echo(f"{filepath}: added hidden counts")
+        else:
+            click.echo(f"{filepath}: already has hidden counts, skipped")
