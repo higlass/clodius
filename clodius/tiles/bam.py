@@ -1,6 +1,8 @@
 import io
 import json
 import math
+import os
+import struct
 
 import numpy as np
 import pandas as pd
@@ -568,9 +570,159 @@ def alignment_tileset_info(file, chromsizes):
         "chromsizes": chromsizes_list,
         "max_zoom": max_zoom,
         "max_tile_width": MAX_TILE_WIDTH,
+        # tiles with a trailing ".d" give a read density overview
+        "density_tiles": True,
     }
 
     return tileset_info
+
+
+# Each entry of a BAI linear index covers 16 kb (2 ** 14 bp)
+LINEAR_INDEX_WINDOW = 2**14
+# The pseudo-bin that holds per-reference stats in a BAI file
+BAI_PSEUDO_BIN = 37450
+
+_density_index_cache = {}
+
+
+def load_bai_density_index(index_file):
+    """Read, for each reference in a BAI index, how many compressed bytes of
+    alignments start in each 16 kb window, and the reference's read count.
+
+    The linear index stores the file offset of the first alignment in each 16
+    kb window, so the difference between neighbouring windows is the size of
+    the alignments in a window. This needs no reads, only the index.
+
+    Returns
+    -------
+    [(bytes_per_window, n_mapped), ...]: one entry per reference, in the order
+        of the BAM header. bytes_per_window is a numpy array (empty if the
+        reference has no reads)
+    """
+    index_file.seek(0)
+    b = index_file.read()
+
+    if b[:4] != b"BAI\x01":
+        raise ValueError("Not a BAI index")
+
+    (n_ref,) = struct.unpack_from("<i", b, 4)
+    c = 8
+    refs = []
+
+    for _ in range(n_ref):
+        (n_bin,) = struct.unpack_from("<i", b, c)
+        c += 4
+        ref_end = None
+        n_mapped = 0
+
+        for _ in range(n_bin):
+            bin_no, n_chunk = struct.unpack_from("<Ii", b, c)
+            c += 8
+            if bin_no == BAI_PSEUDO_BIN and n_chunk == 2:
+                _, ref_end, n_mapped, _ = struct.unpack_from("<4Q", b, c)
+            c += 16 * n_chunk
+
+        (n_intv,) = struct.unpack_from("<i", b, c)
+        c += 4
+        offsets = np.frombuffer(b, dtype="<u8", count=n_intv, offset=c) >> 16
+        c += 8 * n_intv
+
+        nonzero = np.flatnonzero(offsets)
+        if not len(nonzero):
+            refs.append((np.zeros(0), 0))
+            continue
+
+        offsets = offsets.astype(np.int64)
+        # Windows before the first read have offset 0: give them the first
+        # read's offset so they get no bytes
+        offsets[: nonzero[0]] = offsets[nonzero[0]]
+        # The last window ends where the reference's reads end
+        end = (ref_end >> 16) if ref_end else offsets[-1]
+        bytes_per_window = np.diff(np.r_[offsets, max(end, offsets[-1])])
+        refs.append((np.maximum(bytes_per_window, 0).astype(float), n_mapped))
+
+    return refs
+
+
+def _cached_density_index(index_file):
+    """Parse a BAI index once per file (and modification time)."""
+    key = None
+    if isinstance(index_file, str):
+        key = (index_file, os.path.getmtime(index_file))
+        if key in _density_index_cache:
+            return _density_index_cache[key]
+        with open(index_file, "rb") as f:
+            refs = load_bai_density_index(f)
+    else:
+        refs = load_bai_density_index(index_file)
+
+    if key:
+        if len(_density_index_cache) > 16:
+            _density_index_cache.clear()
+        _density_index_cache[key] = refs
+    return refs
+
+
+def _bam_reference_names(file):
+    def _bam_src():
+        file.seek(0)
+        return file
+
+    return [name for name, _ in ox.from_bam(_bam_src, tag_defs=[]).chrom_sizes]
+
+
+def density_tile(file, index_file, tsinfo, start_pos, end_pos, num_bins=256):
+    """An overview of where the reads are in a region, estimated from the BAI
+    index alone: the approximate number of reads starting in each of
+    num_bins bins between start_pos and end_pos (absolute coordinates).
+
+    A reference's reads are spread over its 16 kb index windows in proportion to
+    their compressed size, so the values are estimates, and bins smaller than 16
+    kb get an even share of their window.
+    """
+    if isinstance(file, str):
+        file = open(file, "rb")
+
+    refs = _cached_density_index(index_file)
+    ref_ids = {name: i for i, name in enumerate(_bam_reference_names(file))}
+
+    bin_size = (end_pos - start_pos) / num_bins
+    edges = start_pos + bin_size * np.arange(num_bins + 1)
+    density = np.zeros(num_bins)
+
+    chrom_start = 0
+    for chrom, length in tsinfo["chromsizes"]:
+        chrom_end = chrom_start + length
+        ref_id = ref_ids.get(chrom)
+
+        if (
+            chrom_end > start_pos
+            and chrom_start < end_pos
+            and ref_id is not None
+            and ref_id < len(refs)
+        ):
+            bytes_per_window, n_mapped = refs[ref_id]
+            total_bytes = bytes_per_window.sum()
+
+            if total_bytes > 0 and n_mapped > 0:
+                # estimated reads in each 16 kb window, then accumulated so
+                # that any interval can be read off by interpolation
+                reads = bytes_per_window * (n_mapped / total_bytes)
+                cum = np.r_[0, np.cumsum(reads)]
+                window_edges = np.minimum(
+                    np.arange(len(cum)) * LINEAR_INDEX_WINDOW, length
+                )
+                rel = np.clip(edges - chrom_start, 0, length)
+                density += np.diff(np.interp(rel, window_edges, cum))
+
+        chrom_start = chrom_end
+
+    return {
+        "density": [round(float(x), 2) for x in density],
+        "binSize": bin_size,
+        "start": start_pos,
+        "end": end_pos,
+    }
 
 
 def alignment_tiles(
@@ -621,7 +773,18 @@ def alignment_tiles(
 
         tile_width = tsinfo["max_width"] // 2 ** int(tile_position[0])
 
-        if max_tile_width and tile_width >= max_tile_width:
+        if len(tile_id_parts) > 3 and tile_id_parts[3] == "d":
+            # uid.z.x.d: an overview of where the reads are, from the index
+            start_pos = int(tile_position[1]) * tile_width
+            generated_tiles += [
+                (
+                    tile_id,
+                    density_tile(
+                        file, index_file, tsinfo, start_pos, start_pos + tile_width
+                    ),
+                )
+            ]
+        elif max_tile_width and tile_width >= max_tile_width:
             # this tile is larger than the max allowed
             return [
                 (

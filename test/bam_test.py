@@ -54,3 +54,26 @@ class MyTestCase(unittest.TestCase):
         )
 
         assert "error" not in tile[0][1]
+
+
+def test_bam_density_tiles():
+    import pysam
+
+    filename = op.join("data", "SRR1770413.sorted.short.bam")
+    tsinfo = ctb.tileset_info(filename)
+    n_mapped = pysam.AlignmentFile(filename).mapped
+
+    # the whole genome in one tile: every read is counted
+    [(tile_id, tile)] = ctb.tiles(filename, ["x.0.0.d"])
+    assert tile_id == "x.0.0.d"
+    assert len(tile["density"]) == 256
+    assert abs(sum(tile["density"]) - n_mapped) < 1
+
+    # the same reads, split across the tiles of a deeper zoom level
+    z = 4
+    total = sum(
+        sum(ctb.tiles(filename, [f"x.{z}.{x}.d"])[0][1]["density"])
+        for x in range(2**z)
+        if x * tsinfo["max_width"] / 2**z < tsinfo["max_pos"][0]
+    )
+    assert abs(total - n_mapped) < 1

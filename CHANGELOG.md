@@ -1,5 +1,10 @@
 Unreleased
 
+- BAM tiles: serve a read density overview for tile ids with a trailing `.d`
+  (`{"density": [...], "binSize", "start", "end"}`, 256 bins of estimated reads),
+  computed from the BAI index alone, so it is fast at any zoom level. Reads are
+  spread over each 16 kb index window by compressed size and scaled to the
+  reference's mapped read count. `tileset_info` lists `density_tiles: true`
 - Add `clodius convert beddb-hidden-density FILEPATH...` and
   `clodius.hidden_density.add_to_beddb`, which add the hidden-interval counts to
   existing beddb files in place, from the zoom level stored with each interval (no
