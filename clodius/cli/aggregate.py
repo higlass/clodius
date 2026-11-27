@@ -1779,3 +1779,32 @@ def multivec(
 def geojson(filepath, output_file, max_per_tile, tile_size, max_zoom):
     """Aggregate a geojson file"""
     _geojson(filepath, output_file, max_per_tile, tile_size, max_zoom)
+
+
+@aggregate.command("protein-map")
+@click.argument("site_dir", metavar="SITE_DIR")
+@click.option("-o", "--output-file", required=True, help="The .pmap file to write (overwritten)")
+@click.option(
+    "--layout",
+    "layouts",
+    multiple=True,
+    help="Record field holding a layout's [x, y] positions (repeatable). Default: every such field",
+)
+@click.option(
+    "--label-layout",
+    default=None,
+    help="The layout the region labels (blocks.json) refer to. Default: the first layout",
+)
+def protein_map(site_dir, output_file, layouts, label_layout):
+    """Pack a higlass-protein-map site folder into one .pmap (SQLite) file.
+
+    SITE_DIR holds data.json, contacts/ (index.json, c###.txt, bb###.json, sse.json) and optionally links.txt,
+    communities.json, blocks.json and fnlabels.json. See clodius.proteinmap for the format.
+    """
+    import clodius.proteinmap as cpm
+
+    counts = cpm.from_site(site_dir, output_file, layouts=list(layouts) or None, label_layout=label_layout)
+    click.echo(
+        f"{output_file}: {counts['chains']} chains, {counts['layouts']} layouts, "
+        f"{counts['labels']} labels, {counts['backbones']} backbones"
+    )

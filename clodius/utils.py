@@ -60,6 +60,11 @@ FILETYPES = {
         "extensions": [".msa.h5"],
         "datatypes": ["msa"],
     },
+    "protein-map": {
+        "description": "Protein map: chains on a 2D map with contacts and 3D traces (clodius aggregate protein-map)",
+        "extensions": [".pmap"],
+        "datatypes": ["protein-map"],
+    },
     "csv": {
         "description": "CSV format",
         "extensions": [".csv"],

@@ -1,5 +1,14 @@
 Unreleased
 
+- Add the `protein-map` filetype (`.pmap`): a whole protein map in one SQLite file, with
+  every chain's record, map positions (one or more layouts), secondary structure, contact
+  map, C-alpha trace and backbone, plus links between chains, named regions (e.g. a
+  function tree's branches, groups, clusters and leaves) and an FTS5 search index
+  (`clodius.proteinmap`). `clodius aggregate protein-map SITE_DIR -o out.pmap` builds one
+  from a higlass-protein-map site folder. `clodius.tiles.proteinmap` serves its
+  `tileset_info`, a `meta` tile (everything drawn zoomed out) and per-chain
+  `contacts`, `traces` and `backbones` tiles, and `suggest()` answers search-box
+  queries with chains and regions, each with the 2D box to zoom to
 - BAM tiles: serve a read density overview for tile ids with a trailing `.d`
   (`{"density": [...], "binSize", "start", "end"}`, 256 bins of estimated reads),
   computed from the BAI index alone, so it is fast at any zoom level. Reads are
