@@ -6,7 +6,8 @@ at a time: the ``meta`` tile holds only the map's summary, and ``points`` tiles 
 every chain's record and position at once from the ``meta`` tile. Either way the heavy per-chain data (contact maps,
 C-alpha traces, backbones) is fetched only for the chains about to be drawn. Tile ids (after the tileset uid):
 
-    meta                      tiled: info, labels, summary (extent, value counts), links
+    meta                      tiled: info, labels, summary (extent, value counts), links, communities (label, size
+                              and per layout centroid and rms spread)
                               not tiled: records, lengths, secondary structure, links, communities, labels
     points.<layout>.<z>.<x>.<y>
                               {"total", "i", "x", "y", "nn", "L", "appear", "retire", "sse": {i: ...}, "r": {field: [...]}}
@@ -29,6 +30,7 @@ import logging
 import re
 
 import apsw
+import numpy as np
 import sosqlite
 
 from clodius.utils import TILE_OPTIONS_CHAR
@@ -74,6 +76,35 @@ def tileset_info(db_file):
     }
 
 
+def _community_centres(conn, layouts):
+    """Each community's label, size and, per layout, its members' centroid and rms distance from it (map domain
+    units): what the plugin needs to place community labels in a tiled map, where it never has every position."""
+    comm = _blob_json(conn, "communities")
+    if not comm or not comm.get("communities"):
+        return []
+    out = [{"label": c["label"], "n": len(c["members"]), "pos": {}} for c in comm["communities"]]
+    for lay in layouts:
+        rows = np.array(conn.cursor().execute("SELECT i, x, y FROM positions WHERE layout = ?", (lay,)).fetchall(),
+                        float).reshape(-1, 3)
+        if not len(rows):
+            continue
+        n = int(rows[:, 0].max()) + 1
+        X, Y = np.full(n, np.nan), np.full(n, np.nan)
+        idx = rows[:, 0].astype(np.int64)
+        X[idx], Y[idx] = rows[:, 1], rows[:, 2]
+        for c, o in zip(comm["communities"], out):
+            m = np.asarray(c["members"], np.int64)
+            m = m[(m < n)]
+            x, y = X[m], Y[m]
+            ok = ~(np.isnan(x) | np.isnan(y))
+            if not ok.any():
+                continue
+            x, y = x[ok], y[ok]
+            cx, cy = float(x.mean()), float(y.mean())
+            o["pos"][lay] = [cx, cy, float(np.sqrt(((x - cx) ** 2 + (y - cy) ** 2).mean()))]
+    return out
+
+
 def meta(db_file):
     """Everything drawn without zooming in: every chain's record, length and secondary structure, plus the links,
     communities and labels."""
@@ -89,6 +120,7 @@ def meta(db_file):
                 "summary": _blob_json(conn, "summary") or {},
                 "links": links[0].decode() if links else None,
                 "labels": labels,
+                "communities": _community_centres(conn, info.get("layouts") or []),
             }
         records, lengths, sse = [], [], []
         for record, L, s in c.execute("SELECT record, L, sse FROM chains ORDER BY i"):

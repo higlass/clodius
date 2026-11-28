@@ -122,6 +122,7 @@ def test_cli_and_filetype(tmp_path):
 
 def test_tile_index(tmp_path):
     site, *_ = make_site(tmp_path)
+    json.dump({"communities": [{"label": "Galectins", "members": [0, 2]}]}, open(site / "communities.json", "w"))
     out = str(tmp_path / "map.pmap")
     cpm.from_site(str(site), out)
     [(_, t)] = ctp.tiles(out, ["uid.points.force.0.0.0"])
@@ -138,6 +139,11 @@ def test_tile_index(tmp_path):
     assert meta["summary"]["counts"]["name"]["Lysozyme C"] == 1
     X, Y, _ = cpm.map_domain([0, 10, 0], [0, 0, 10])
     assert meta["summary"]["extent"]["force"] == [X.min(), Y.min(), X.max(), Y.max()]
+    # communities come as their centroid and rms spread per layout (the plugin never has every member's position)
+    [comm] = meta["communities"]
+    cx, cy = (X[0] + X[2]) / 2, (Y[0] + Y[2]) / 2
+    assert comm["label"] == "Galectins" and comm["n"] == 2
+    assert np.allclose(comm["pos"]["force"], [cx, cy, np.hypot(X[0] - cx, Y[0] - cy)])
 
     # zoom 0: one tile with every chain, capped at per_tile; the linked chains (0 and 2) come first
     [(_, t)] = ctp.tiles(out, ["uid.points.force.0.0.0"])

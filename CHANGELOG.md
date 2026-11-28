@@ -1,5 +1,8 @@
 Unreleased
 
+- A tiled protein map's `meta` tile now includes its communities: each one's label,
+  size and, per layout, its members' centroid and rms spread, so the plugin can show
+  community labels without loading every chain
 - Protein maps can be served one tile at a time: `clodius aggregate protein-map-index
   FILE.pmap` adds a tile index (each chain's priority, nearest-neighbour distance,
   short record fields and an R*Tree of positions), after which the `meta` tile holds
