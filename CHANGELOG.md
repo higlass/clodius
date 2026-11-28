@@ -1,5 +1,14 @@
 Unreleased
 
+- Protein maps can be served one tile at a time: `clodius aggregate protein-map-index
+  FILE.pmap` adds a tile index (each chain's priority, nearest-neighbour distance,
+  short record fields and an R*Tree of positions), after which the `meta` tile holds
+  only the map's labels and summary (extent, value counts of short fields) and
+  `points.<layout>.<z>.<x>.<y>` tiles send up to 3,000 chains each (`--per-tile`),
+  highest priority first. `records.<i>_<j>` tiles return whole records.
+  `--label-levels` stores box-label zoom windows placed ahead of time by
+  higlass-protein-map's `scripts/label-levels.py`. For the 107k-complex PDB map the
+  first load drops from 66 MB to under 4 MB
 - Add the `protein-map` filetype (`.pmap`): a whole protein map in one SQLite file, with
   every chain's record, map positions (one or more layouts), secondary structure, contact
   map, C-alpha trace and backbone, plus links between chains, named regions (e.g. a

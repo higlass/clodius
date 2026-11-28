@@ -1808,3 +1808,27 @@ def protein_map(site_dir, output_file, layouts, label_layout):
         f"{output_file}: {counts['chains']} chains, {counts['layouts']} layouts, "
         f"{counts['labels']} labels, {counts['backbones']} backbones"
     )
+
+
+@aggregate.command("protein-map-index")
+@click.argument("pmap_file", metavar="PMAP_FILE")
+@click.option(
+    "--label-levels",
+    default=None,
+    help="JSON of box-label zoom windows from higlass-protein-map's scripts/label-levels.py",
+)
+@click.option("--per-tile", default=3000, show_default=True, help="Points per tile")
+def protein_map_index(pmap_file, label_levels, per_tile):
+    """Add a tile index to a .pmap file, so tile servers send its map one tile at a time.
+
+    Without one, a viewer has to load every chain's record before it can draw anything. Rerun it after changing
+    the file's chains or positions; label levels added earlier are kept unless --label-levels replaces them.
+    """
+    import clodius.proteinmap as cpm
+
+    levels = json.load(open(label_levels)) if label_levels else None
+    res = cpm.add_tile_index(pmap_file, label_levels=levels, per_tile=per_tile)
+    click.echo(
+        f"{pmap_file}: tile index for {res['chains']} chains in {res['layouts']} layouts; "
+        f"tile fields {', '.join(res['tile_fields'])}; label levels for {', '.join(res['label_levels']) or 'no layout'}"
+    )

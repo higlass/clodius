@@ -118,3 +118,51 @@ def test_cli_and_filetype(tmp_path):
     assert "3 chains" in result.output
     assert cu.infer_filetype(out) == "protein-map"
     assert cu.infer_datatype("protein-map") == "protein-map"
+
+
+def test_tile_index(tmp_path):
+    site, *_ = make_site(tmp_path)
+    out = str(tmp_path / "map.pmap")
+    cpm.from_site(str(site), out)
+    [(_, t)] = ctp.tiles(out, ["uid.points.force.0.0.0"])
+    assert "error" in t  # no tile index yet
+
+    result = CliRunner().invoke(cca.aggregate, ["protein-map-index", out, "--per-tile", "2"])
+    assert result.exit_code == 0, result.output
+    info = ctp.tileset_info(out)
+    assert info["tiled"] and info["per_tile"] == 2 and info["tile_fields"] == ["entity", "name", "uniprot"]
+
+    # the meta tile is small: no records, just info, labels and the summary
+    [(_, meta)] = ctp.tiles(out, ["uid.meta"])
+    assert "records" not in meta and [lab[3] for lab in meta["labels"]] == ["Lectins", "Hydrolases"]
+    assert meta["summary"]["counts"]["name"]["Lysozyme C"] == 1
+    X, Y, _ = cpm.map_domain([0, 10, 0], [0, 0, 10])
+    assert meta["summary"]["extent"]["force"] == [X.min(), Y.min(), X.max(), Y.max()]
+
+    # zoom 0: one tile with every chain, capped at per_tile; the linked chains (0 and 2) come first
+    [(_, t)] = ctp.tiles(out, ["uid.points.force.0.0.0"])
+    assert t["total"] == 3 and sorted(t["i"]) == [0, 2]
+    k = t["i"].index(0)
+    assert t["x"][k] == int(X[0]) and t["y"][k] == int(Y[0]) and t["L"][k] == 5
+    assert t["r"]["name"][k] == "Galectin-3" and t["sse"] == {"0": "H0-2", "2": "E1-3"}
+    assert abs(t["nn"][k] - np.hypot(X[0] - X[2], Y[0] - Y[2])) < 0.1
+
+    # every chain sits in exactly one tile of a level
+    seen = []
+    for x in range(4):
+        for y in range(4):
+            [(_, t)] = ctp.tiles(out, [f"uid.points.force.2.{x}.{y}"])
+            seen += t["i"]
+    assert sorted(seen) == [0, 1, 2]
+
+    [(_, r)] = ctp.tiles(out, ["uid.records.1"])
+    assert r["chains"]["1"]["force"] == [10.0, 0.0]
+
+    # label levels are stored and served, and kept when the index is rebuilt without them
+    levels = {"force": {"params": {"labelField": "name"}, "appear": [3, None, 5], "retire": [9, None, None]}}
+    cpm.add_tile_index(out, label_levels=levels)
+    cpm.add_tile_index(out)
+    assert ctp.tileset_info(out)["label_levels"] == {"force": {"labelField": "name"}}
+    [(_, t)] = ctp.tiles(out, ["uid.points.force.0.0.0"])
+    k = t["i"].index(0)
+    assert t["appear"][k] == 3 and t["retire"][k] == 9

@@ -1,10 +1,19 @@
 """Tiles and search for protein maps stored as ``.pmap`` files (see ``clodius.proteinmap`` for the format).
 
-The higlass-protein-map plugin lays out protein names and nearest-neighbour distances over the whole map, so it
-loads every chain's record and position once (the ``meta`` tile) and fetches the heavy per-chain data (contact maps,
-C-alpha traces, backbones) only for the chains it is about to draw. Tile ids (after the tileset uid):
+A file with a tile index (``clodius.proteinmap.add_tile_index``, ``"tiled"`` in its tileset info) is sent one tile
+at a time: the ``meta`` tile holds only the map's summary, and ``points`` tiles hold up to ``per_tile`` chains each
+(highest priority first) with their positions, lengths and short record fields. Without the index the plugin loads
+every chain's record and position at once from the ``meta`` tile. Either way the heavy per-chain data (contact maps,
+C-alpha traces, backbones) is fetched only for the chains about to be drawn. Tile ids (after the tileset uid):
 
-    meta                      records, lengths, secondary structure, links, labels and layouts
+    meta                      tiled: info, labels, summary (extent, value counts), links
+                              not tiled: records, lengths, secondary structure, links, communities, labels
+    points.<layout>.<z>.<x>.<y>
+                              {"total", "i", "x", "y", "nn", "L", "appear", "retire", "sse": {i: ...}, "r": {field: [...]}}
+                              columns over the tile's chains: integer map position, nearest-neighbour distance, length,
+                              box-label zoom window (null: never), secondary structure (only where a diagram can show
+                              at this zoom), short record fields
+    records.<i>_<j>_...       {"chains": {i: record}}: whole records
     contacts.<i>_<j>_...      {"chains": {i: base64 contacts}} (raw-deflated int16 (i - previous i, j - i) pairs)
     traces.<i>_<j>_...        {"chains": {i: base64 trace}} (raw-deflated int16 C-alpha differences, trace_unit A)
     backbones.<i>_<j>_...     {"chains": {i: {"seq": ..., "z": base64 backbone}}}
@@ -14,6 +23,7 @@ the box (in map domain units) to zoom to.
 """
 
 import base64
+import heapq
 import json
 import logging
 import re
@@ -27,6 +37,9 @@ logger = logging.getLogger(__name__)
 sovfs = sosqlite.SmartOpenVFS(name="so-vfs")
 
 MAX_CHAINS_PER_TILE = 200
+MAX_ZOOM = 8
+# the plugin's diagram sizes (labels.js): a chain gets a diagram once 0.45 x nn x pixels-per-unit x sizeOf(L) >= 14 px
+DIAGRAM_MIN, DIAGRAM_MAX, L_FULL = 14, 3000, 600
 CHAIN_BOX = 6000  # half-width of the box a chain search result zooms to (map domain units; the map is 2^20 wide)
 KINDS = {"contacts": "contacts", "traces": "trace", "backbones": "backbone"}
 
@@ -37,6 +50,11 @@ def _connect(db_file):
 
 def _info(conn):
     return {k: json.loads(v) for k, v in conn.cursor().execute("SELECT key, value FROM tileset_info")}
+
+
+def _blob_json(conn, name):
+    row = conn.cursor().execute("SELECT data FROM blobs WHERE name = ?", (name,)).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def tileset_info(db_file):
@@ -50,7 +68,7 @@ def tileset_info(db_file):
         "min_pos": [0, 0],
         "max_pos": [d, d],
         "max_width": d,
-        "max_zoom": 8,
+        "max_zoom": MAX_ZOOM,
         "tile_size": 256,
         "chromsizes": [["map", d]],
     }
@@ -62,6 +80,16 @@ def meta(db_file):
     with _connect(db_file) as conn:
         c = conn.cursor()
         info = _info(conn)
+        if info.get("tiled"):
+            links = c.execute("SELECT data FROM blobs WHERE name = 'links'").fetchone()
+            labels = [list(r) for r in c.execute(
+                "SELECT id, level, parent, label, layout, x, y, r, n FROM labels ORDER BY level, n DESC")]
+            return {
+                "info": info,
+                "summary": _blob_json(conn, "summary") or {},
+                "links": links[0].decode() if links else None,
+                "labels": labels,
+            }
         records, lengths, sse = [], [], []
         for record, L, s in c.execute("SELECT record, L, sse FROM chains ORDER BY i"):
             records.append(json.loads(record))
@@ -100,6 +128,69 @@ def chains(db_file, kind, indices):
     return {"chains": out}
 
 
+def _size_of(L):
+    return max(0.3, min(1.0, ((L or 1) / L_FULL) ** 0.5))
+
+
+def points(db_file, layout, z, x, y):
+    """One tile of the map: up to per_tile chains in tile (z, x, y), highest priority first, as columns."""
+    with _connect(db_file) as conn:
+        c = conn.cursor()
+        info = _info(conn)
+        if not info.get("tiled"):
+            return {"error": "this protein map has no tile index (clodius aggregate protein-map-index)"}
+        layouts = info["layouts"]
+        if layout not in layouts:
+            return {"error": f"no layout {layout}"}
+        li = layouts.index(layout)
+        z = max(0, min(MAX_ZOOM, z))
+        tw = info["domain"] // 2 ** z
+        box = (x * tw, (x + 1) * tw - 1, y * tw, (y + 1) * tw - 1, li)
+        where = "r.x0 >= ? AND r.x0 <= ? AND r.y0 >= ? AND r.y0 <= ? AND r.l0 = ?"
+        # the box's chains by priority, sorted here: an ORDER BY over a whole map's rows would need a temp file,
+        # which the smart_open VFS can't make
+        found = c.execute(
+            f"SELECT r.rank, r.id FROM points_rtree r WHERE {where}", box).fetchall()
+        total = len(found)
+        top = [pid for _, pid in heapq.nsmallest(int(info.get("per_tile") or 3000), found)]
+        rows = []
+        for k in range(0, len(top), 500):
+            part = top[k:k + 500]
+            rows += c.execute(
+                f"SELECT p.rank, p.i, r.x0, r.y0, p.nn, p.appear, p.retire, p.L, p.sse, p.fields "
+                f"FROM points p JOIN points_rtree r ON r.id = p.id "
+                f"WHERE p.id IN ({','.join('?' * len(part))})", part).fetchall()
+        rows.sort()
+    fields = info.get("tile_fields") or ["entity", "name"]
+    # tiles draw at >= 256 px, so this is the least pixels per unit the tile is drawn at
+    ppu_min = 256 * 2 ** z / info["domain"]
+    out = {"total": total, "i": [], "x": [], "y": [], "nn": [], "L": [], "appear": [], "retire": [], "sse": {},
+           "r": {f: [] for f in fields}}
+    for _, i, px, py, nn, appear, retire, L, sse, values in rows:
+        out["i"].append(i)
+        out["x"].append(px)
+        out["y"].append(py)
+        out["nn"].append(round(nn, 1) if nn is not None else None)
+        out["L"].append(L)
+        out["appear"].append(appear)
+        out["retire"].append(retire)
+        if sse and nn is not None and (z >= MAX_ZOOM or
+                                       min(DIAGRAM_MAX, 0.45 * nn * ppu_min) * _size_of(L) >= DIAGRAM_MIN / 2):
+            out["sse"][str(i)] = sse
+        for f, v in zip(fields, json.loads(values)):
+            out["r"][f].append(v)
+    return out
+
+
+def records(db_file, indices):
+    """Whole records of up to MAX_CHAINS_PER_TILE chains."""
+    indices = sorted(set(indices))[:MAX_CHAINS_PER_TILE]
+    with _connect(db_file) as conn:
+        q = ",".join("?" * len(indices))
+        rows = conn.cursor().execute(f"SELECT i, record FROM chains WHERE i IN ({q})", indices).fetchall()
+    return {"chains": {str(i): json.loads(r) for i, r in rows}}
+
+
 def tiles(db_file, tile_ids):
     """Tiles for ids of the form ``uid.meta`` or ``uid.<kind>.<i>_<j>_...`` (see the module docstring)."""
     out = []
@@ -108,6 +199,10 @@ def tiles(db_file, tile_ids):
         try:
             if parts[1] == "meta":
                 out.append((tile_id, meta(db_file)))
+            elif parts[1] == "points" and len(parts) == 6:
+                out.append((tile_id, points(db_file, parts[2], int(parts[3]), int(parts[4]), int(parts[5]))))
+            elif parts[1] == "records" and len(parts) > 2:
+                out.append((tile_id, records(db_file, [int(v) for v in parts[2].split("_") if v])))
             elif parts[1] in KINDS and len(parts) > 2:
                 out.append((tile_id, chains(db_file, parts[1], [int(v) for v in parts[2].split("_") if v])))
             else:

@@ -222,3 +222,158 @@ def from_site(site, output, layouts=None, label_layout=None, search_fields=("ent
     conn.close()
     return {"chains": n, "layouts": len(layouts), "labels": n_labels,
             "backbones": sum(b is not None for b in backbones)}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Tile index: lets a tile server send the map one tile at a time instead of every chain's record up front.
+# ---------------------------------------------------------------------------------------------------------------
+
+TILE_INDEX_VERSION = 1
+PER_TILE = 3000  # points per tile, highest priority first
+TILE_VALUE_MAX = 100  # strings longer than this are cut in tiles (the records tile kind has them whole)
+TILE_FIELD_P95 = 64  # record fields whose 95th-percentile length is over this are left out of tiles
+SUMMARY_DISTINCT_MAX = 20000  # string fields with at most this many distinct values get value counts
+SUMMARY_TOP = 200  # ...of their most common values
+LINK_DEGREE_SCORE = int(0.7 * 255)  # links this strong count towards a chain's priority (as the plugin's labels do)
+
+
+def _links_degree(blob, n):
+    """Links per chain at score >= 0.7 from a links blob (n, newline, base64 of Uint16 i, Uint16 j, Uint8 score)."""
+    deg = np.zeros(n, np.int64)
+    if not blob:
+        return deg
+    head, b64 = blob.decode().split("\n", 1)
+    m = int(head)
+    raw = base64.b64decode(b64.strip())
+    i = np.frombuffer(raw, "<u2", m, 0)
+    j = np.frombuffer(raw, "<u2", m, 2 * m)
+    s = np.frombuffer(raw, "u1", m, 4 * m)
+    keep = s >= LINK_DEGREE_SCORE
+    np.add.at(deg, i[keep], 1)
+    np.add.at(deg, j[keep], 1)
+    return deg
+
+
+def _nearest_neighbour(X, Y):
+    from scipy.spatial import cKDTree
+
+    if len(X) < 2:
+        return np.full(len(X), np.inf)
+    d, _ = cKDTree(np.column_stack([X, Y])).query(np.column_stack([X, Y]), k=2)
+    return d[:, 1]
+
+
+def add_tile_index(path, label_levels=None, per_tile=PER_TILE, seed=12345):
+    """Add (or rebuild) the tile index of a .pmap file, so tile servers can serve it tile by tile.
+
+    Writes:
+      points(id, layout, i, x, y, nn, rank, appear, retire, L, sse, fields)
+                                                              per layout and chain: map position, distance to the
+                                                              nearest neighbour, priority (0 first: most linked,
+                                                              then a fixed shuffle), box-label zoom window, length,
+                                                              secondary structure and the tile fields' values (JSON
+                                                              list, long strings cut), so tiles read only this table
+      points_rtree(id, x0, x1, y0, y1, l0, l1, +rank)         integer positions (and layout number) for box queries
+      blobs "summary"                                         per layout extent, value counts of short string fields
+      tileset_info "tiled", "per_tile", "tile_fields", "label_levels"
+
+    Parameters
+    ----------
+    label_levels: dict or None
+        Box-label placement from the plugin's LabelLayout (see higlass-protein-map scripts/label-levels.py):
+        {layout: {"params": {...}, "appear": [...], "retire": [...]}} with None for "never". Layouts missing from
+        it keep the levels they have.
+    per_tile: int
+        Points per tile.
+    """
+    conn = sqlite3.connect(path)
+    info = {k: json.loads(v) for k, v in conn.execute("SELECT key, value FROM tileset_info")}
+    n = info["n"]
+    layouts = info["layouts"]
+    old_levels = {}
+    if conn.execute("SELECT name FROM sqlite_master WHERE name = 'points'").fetchone():
+        for lay, i, a, r in conn.execute("SELECT layout, i, appear, retire FROM points"):
+            old_levels.setdefault(lay, {})[i] = (a, r)
+    levels_info = dict(info.get("label_levels") or {})
+
+    chain_rows = conn.execute("SELECT record, L, sse FROM chains ORDER BY i").fetchall()
+    records = [json.loads(r) for r, _, _ in chain_rows]
+    links = conn.execute("SELECT data FROM blobs WHERE name = 'links'").fetchone()
+    deg = _links_degree(links[0] if links else None, n)
+    shuffle = np.random.default_rng(seed).permutation(n)  # shuffle[k]: chain at shuffled position k
+    pos = np.empty(n, np.int64)
+    pos[shuffle] = np.arange(n)
+    order = np.lexsort((pos, -deg))  # most linked first, ties in shuffled order
+    rank = np.empty(n, np.int64)
+    rank[order] = np.arange(n)
+
+    # which record fields go into tiles: short ones (layout positions come separately)
+    lengths = {}
+    for r in records:
+        for k, v in r.items():
+            lengths.setdefault(k, []).append(len(json.dumps(v)))
+    tile_fields = [k for k, v in lengths.items()
+                   if k not in layouts and (k in ("entity", "name") or np.percentile(v, 95) <= TILE_FIELD_P95)]
+
+    # value counts of string fields with few distinct values (colour legends, e.g. families or branches)
+    counts = {}
+    for k in tile_fields:
+        c = {}
+        for r in records:
+            v = r.get(k)
+            if isinstance(v, str):
+                c[v] = c.get(v, 0) + 1
+        if c and len(c) <= SUMMARY_DISTINCT_MAX:
+            counts[k] = dict(sorted(c.items(), key=lambda kv: -kv[1])[:SUMMARY_TOP])
+
+    with conn:
+        conn.executescript(
+            """
+            DROP TABLE IF EXISTS points;
+            DROP TABLE IF EXISTS points_rtree;
+            CREATE TABLE points (id INTEGER PRIMARY KEY, layout TEXT, i INTEGER, x REAL, y REAL, nn REAL,
+                                 rank INTEGER, appear REAL, retire REAL, L INTEGER, sse TEXT, fields TEXT);
+            CREATE VIRTUAL TABLE points_rtree USING rtree_i32(id, x0, x1, y0, y1, l0, l1, +rank);
+            """
+        )
+        def short(v):
+            return v[:TILE_VALUE_MAX - 1] + "\u2026" if isinstance(v, str) and len(v) > TILE_VALUE_MAX else v
+
+        tile_values = [json.dumps([short(r.get(f)) for f in tile_fields], separators=(",", ":")) for r in records]
+        extent = {}
+        for li, lay in enumerate(layouts):
+            rows = conn.execute("SELECT i, x, y FROM positions WHERE layout = ? ORDER BY i", (lay,)).fetchall()
+            idx = np.array([r[0] for r in rows], np.int64)
+            X = np.array([r[1] for r in rows], float)
+            Y = np.array([r[2] for r in rows], float)
+            NN = _nearest_neighbour(X, Y)
+            extent[lay] = [float(X.min()), float(Y.min()), float(X.max()), float(Y.max())]
+            given = (label_levels or {}).get(lay)
+            if given:
+                levels_info[lay] = given.get("params") or {}
+            lv = []
+            for k, i in enumerate(idx):
+                if given:
+                    a, r = given["appear"][i], given["retire"][i]
+                else:
+                    a, r = old_levels.get(lay, {}).get(int(i), (None, None))
+                lv.append((a, r))
+            base = li * n
+            conn.executemany(
+                "INSERT INTO points VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ((base + int(i), lay, int(i), float(X[k]), float(Y[k]), float(NN[k]) if np.isfinite(NN[k]) else None,
+                  int(rank[i]), lv[k][0], lv[k][1], chain_rows[i][1], chain_rows[i][2] or None, tile_values[i])
+                 for k, i in enumerate(idx)))
+            xi, yi = np.floor(X).astype(np.int64), np.floor(Y).astype(np.int64)
+            conn.executemany("INSERT INTO points_rtree VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                             ((base + int(i), int(xi[k]), int(xi[k]), int(yi[k]), int(yi[k]), li, li, int(rank[i]))
+                              for k, i in enumerate(idx)))
+        conn.execute("CREATE INDEX points_layout_i ON points (layout, i)")
+        summary = {"extent": extent, "counts": counts}
+        conn.execute("INSERT OR REPLACE INTO blobs VALUES ('summary', ?)", (json.dumps(summary).encode(),))
+        for k, v in {"tiled": TILE_INDEX_VERSION, "per_tile": per_tile, "tile_fields": tile_fields,
+                     "label_levels": levels_info or None}.items():
+            conn.execute("INSERT OR REPLACE INTO tileset_info VALUES (?, ?)", (k, json.dumps(v)))
+    conn.close()
+    return {"chains": n, "layouts": len(layouts), "tile_fields": tile_fields,
+            "label_levels": sorted(levels_info)}
