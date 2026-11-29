@@ -1,4 +1,4 @@
-Unreleased
+v0.23.0
 
 - A tiled protein map's `meta` tile now includes its communities: each one's label,
   size and, per layout, its members' centroid and rms spread, so the plugin can show
